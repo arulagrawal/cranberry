@@ -11,7 +11,7 @@ use crate::config::{Config, MouseAction, app_matches};
 use crate::geometry::{Direction, Rect};
 use crate::motion::Mover;
 use crate::platform::{
-    Backend, Border, Display, Modifier, MouseButton, Overlay, WindowEvent, WindowInfo,
+    Backend, Border, Display, Modifier, MouseButton, Overlay, WindowEvent, WindowMeta,
 };
 
 /// The layout of a Space (virtual desktop) other than the current one: on
@@ -37,7 +37,8 @@ pub struct Manager<B: Backend> {
     mover: Mover,
     /// Last frame each window was seen at or sent to.
     frames: HashMap<WinId, Rect>,
-    apps: HashMap<WinId, String>,
+    /// Accessibility and application metadata of every known window.
+    window_meta: HashMap<WinId, WindowMeta>,
     /// Windows the user took out of the layout.
     floating: HashSet<WinId>,
     /// Where each floating window `cberry zoom` grew was before.
@@ -228,7 +229,7 @@ impl<B: Backend> Manager<B> {
             displays: Vec::new(),
             spaces: HashMap::new(),
             frames: HashMap::new(),
-            apps: HashMap::new(),
+            window_meta: HashMap::new(),
             floating: HashSet::new(),
             float_zooms: HashMap::new(),
             spots: HashMap::new(),
@@ -357,12 +358,19 @@ impl<B: Backend> Manager<B> {
             self.backend.set_hotkeys(&config.hotkeys.join("\n"));
         }
         self.config = config;
-        let floats = |apps: &HashMap<WinId, String>, config: &Config, id: &WinId| {
-            let app = apps.get(id).map_or("", String::as_str);
-            config.float_apps.iter().any(|a| app_matches(a, app))
+        if self.config.has_title_rules() {
+            for (id, title) in self.backend.take_dirty_titles() {
+                if let Some(meta) = self.window_meta.get_mut(&id) {
+                    meta.title = title;
+                }
+            }
+        }
+        let floats = |meta: &HashMap<WinId, WindowMeta>, config: &Config, id: &WinId| {
+            meta.get(id)
+                .is_some_and(|m| config.float_rule_for(m).is_some_and(|(_, float)| float))
         };
         for id in self.tree.windows() {
-            if floats(&self.apps, &self.config, &id) {
+            if floats(&self.window_meta, &self.config, &id) {
                 self.tree.remove(id);
                 self.mover.halt(id);
                 if self.focused == Some(id) {
@@ -372,7 +380,7 @@ impl<B: Backend> Manager<B> {
         }
         for space in self.spaces.values_mut() {
             for id in space.tree.windows() {
-                if floats(&self.apps, &self.config, &id) {
+                if floats(&self.window_meta, &self.config, &id) {
                     space.tree.remove(id);
                     if space.focused == Some(id) {
                         space.focused = space.tree.windows().last().copied();
@@ -575,7 +583,7 @@ impl<B: Backend> Manager<B> {
         self.seen.retain(|w| alive.contains(w));
         self.closed.retain(|w| on_screen.contains(w));
         self.frames.retain(|w, _| on_screen.contains(w));
-        self.apps.retain(|w, _| alive.contains(w));
+        self.window_meta.retain(|w, _| alive.contains(w));
         if self.focused.is_some_and(|f| !self.tree.contains(f)) {
             self.focused = None;
         }
@@ -583,90 +591,105 @@ impl<B: Backend> Manager<B> {
         // Open windows in the order the backend lists them, but put the
         // focused one last so it ends up next to where the user is looking.
         self.stack = windows.iter().map(|w| w.id).collect();
-        self.manageable = windows
-            .iter()
-            .filter(|w| w.tileable)
-            .map(|w| w.id)
-            .collect();
-        self.movable = windows.iter().filter(|w| w.movable).map(|w| w.id).collect();
+        self.manageable.clear();
+        self.movable.clear();
         self.close_scratchpads_left_behind(&shown);
         let mut new = Vec::new();
         for info in windows {
-            if !self.mover.in_motion(info.id) {
-                self.frames.insert(info.id, info.frame);
+            let id = info.id;
+            let frame = info.frame;
+            if !self.mover.in_motion(id) {
+                self.frames.insert(id, frame);
             }
-            self.apps.insert(info.id, info.app.clone());
+            let meta = info.into_meta();
+
+            let may_tile = should_tile_meta(&self.config, &meta);
+            let mut placed_or_sent = false;
             // A window counts as seen once cberry can manage it: a new one is
             // often listed a poll or two before its Accessibility element
             // turns up, and the rule must still apply then.
-            if info.movable && !self.seen.contains(&info.id) {
-                // A grid rule floats the window at its cell (a fixed-size
-                // one too); a Space rule then may still send it away (it
-                // keeps its place there).
-                let placed = self.show_started_scratchpad(&info) || self.place_by_grid(&info);
-                if placed || info.tileable {
-                    self.seen.insert(info.id);
+            if (meta.movable || meta.can_move) && !self.seen.contains(&id) {
+                let placed = (meta.movable && self.show_started_scratchpad(id, frame, &meta.app))
+                    || self.place_by_grid(id, frame, &meta);
+                let sent = self.send_by_rule(id, &meta);
+                if placed || sent || meta.tileable || may_tile || !meta.movable {
+                    self.seen.insert(id);
                 }
-                if (info.tileable && self.send_by_rule(info.id, &info.app)) || placed {
-                    continue;
-                }
+                placed_or_sent = placed || sent;
             }
-            let on = spaces.get(&info.id).copied();
-            let wanted = info.tileable
+
+            let explicitly_managed =
+                may_tile || self.floating.contains(&id) || self.is_tiled_anywhere(id);
+            if meta.tileable || (explicitly_managed && meta.can_move && meta.can_resize) {
+                self.manageable.insert(id);
+            }
+            if meta.movable || (explicitly_managed && meta.can_move) {
+                self.movable.insert(id);
+            }
+
+            let scratchpad = self.is_scratchpad_app(&meta.app);
+            self.window_meta.insert(id, meta);
+
+            if placed_or_sent {
+                continue;
+            }
+            let on = spaces.get(&id).copied();
+            let wanted = may_tile
                 && on.is_some_and(|s| shown.contains(&s) && !float_spaces.contains(&s))
-                && !self.floating.contains(&info.id)
-                && !self.closed.contains(&info.id)
-                && !self.is_scratchpad_app(&info.app)
-                && !self
-                    .config
-                    .float_apps
-                    .iter()
-                    .any(|a| app_matches(a, &info.app));
-            if let Some(s) = on.filter(|_| wanted && !self.is_tiled_anywhere(info.id)) {
-                new.push((info.id, s));
+                && !self.floating.contains(&id)
+                && !self.closed.contains(&id)
+                && !scratchpad;
+            if let Some(s) = on.filter(|_| wanted && !self.is_tiled_anywhere(id)) {
+                new.push((id, s));
             }
         }
         dirty |= self.keep_layouts(&mut new, focused_now);
         new.sort_by_key(|(w, _)| Some(*w) == focused_now);
         for (id, s) in new {
-            if s == self.active_space {
-                let target = self.split_target(id);
-                self.tile(id, target);
-                if focused_now == Some(id) || self.focused.is_none() {
-                    self.focused = Some(id);
-                }
-            } else {
-                // On another display: next to the window last focused there.
-                let (inner, gap, ratio) = (
-                    self.inner_area_of(s),
-                    self.config.gap,
-                    self.config.split_ratio,
-                );
-                let state = self.spaces.entry(s).or_default();
-                let target = state
-                    .focused
-                    .filter(|t| state.tree.contains(*t))
-                    .or_else(|| state.tree.windows().last().copied());
-                let spot = self.spots.remove(&id).map(|(_, spot)| spot);
-                let state = self.spaces.entry(s).or_default();
-                match spot {
-                    Some(spot) => state.tree.insert_at_spot(id, &spot),
-                    None => {
-                        debug!("tiling window {id} next to {target:?} on another display");
-                        state.tree.insert(id, target, inner, gap, ratio)
-                    }
-                };
-                state.focused = Some(id);
-                if focused_now == Some(id) {
-                    self.make_current(s);
-                    self.focused = Some(id);
-                }
-            }
+            self.tile_on_space(id, s, focused_now);
             dirty = true;
         }
 
         if dirty {
             self.relayout();
+        }
+    }
+
+    /// Inserts `id` into the BSP layout of Space `s` (either the active Space
+    /// or another visible display's Space).
+    fn tile_on_space(&mut self, id: WinId, s: u64, focused_now: Option<WinId>) {
+        if s == self.active_space {
+            let target = self.split_target(id);
+            self.tile(id, target);
+            if focused_now == Some(id) || self.focused.is_none() {
+                self.focused = Some(id);
+            }
+        } else {
+            // On another display: next to the window last focused there.
+            let (inner, gap, ratio) = (
+                self.inner_area_of(s),
+                self.config.gap,
+                self.config.split_ratio,
+            );
+            let state = self.spaces.entry(s).or_default();
+            let target = state
+                .focused
+                .filter(|t| state.tree.contains(*t))
+                .or_else(|| state.tree.windows().last().copied());
+            let spot = self.spots.remove(&id).map(|(_, spot)| spot);
+            let state = self.spaces.entry(s).or_default();
+            match spot {
+                Some(spot) => state.tree.insert_at_spot(id, &spot),
+                None => {
+                    debug!("tiling window {id} next to {target:?} on another display");
+                    state.tree.insert(id, target, inner, gap, ratio)
+                }
+            };
+            state.focused = Some(id);
+            if focused_now == Some(id) {
+                self.make_current(s);
+                self.focused = Some(id);
+            }
         }
     }
 
@@ -890,32 +913,31 @@ impl<B: Backend> Manager<B> {
         Ok((n, id))
     }
 
-    /// Floats a newly opened window at the grid cell its app's rule names.
+    /// Floats a newly opened window at the grid cell its matching rule names.
     /// One that cannot be resized keeps its size and is put against the
     /// screen edges the cell touches (centred in it along the others).
     /// Returns whether it was placed.
-    fn place_by_grid(&mut self, info: &WindowInfo) -> bool {
-        let (id, app) = (info.id, info.app.as_str());
-        let Some(grid) = self
-            .config
-            .grid_rules
-            .iter()
-            .find(|(a, _)| app_matches(a, app))
-            .map(|(_, g)| *g)
-        else {
+    fn place_by_grid(&mut self, id: WinId, current_frame: Rect, meta: &WindowMeta) -> bool {
+        let app = meta.app.as_str();
+        let Some((matcher, grid)) = self.config.grid_rule_for(meta) else {
             return false;
         };
-        let area = self.inner_area();
+        if !meta.movable && !(matcher.targets_non_standard() && meta.can_move) {
+            return false;
+        }
+        let area = self.inner_area_around(current_frame);
         let cell = area.grid_cell(grid);
-        let frame = if info.tileable {
+        let frame = if meta.tileable || meta.can_resize {
             cell
         } else {
-            area.align_in(cell, info.frame.w, info.frame.h)
+            area.align_in(cell, current_frame.w, current_frame.h)
         };
         self.floating.insert(id);
         self.mover.halt(id);
-        self.backend.update_frame(id, frame, info.frame);
-        self.frames.insert(id, frame);
+        self.backend.update_frame(id, frame, current_frame);
+        if self.frames.contains_key(&id) {
+            self.frames.insert(id, frame);
+        }
         info!("window {id} of {app} floats at grid {grid:?}: {frame:?}");
         true
     }
@@ -929,7 +951,7 @@ impl<B: Backend> Manager<B> {
 
     /// Shows a window of a scratchpad just started. Returns whether it was
     /// one.
-    fn show_started_scratchpad(&mut self, info: &WindowInfo) -> bool {
+    fn show_started_scratchpad(&mut self, id: WinId, frame: Rect, app: &str) -> bool {
         let Some(name) = self.scratch_starting.clone() else {
             return false;
         };
@@ -937,15 +959,15 @@ impl<B: Backend> Manager<B> {
             .config
             .scratchpads
             .iter()
-            .find(|(n, a, _)| *n == name && app_matches(a, &info.app))
+            .find(|(n, a, _)| *n == name && app_matches(a, app))
             .cloned()
         else {
             return false;
         };
         self.scratch_starting = None;
-        self.scratch_windows.insert(name, info.id);
-        self.frames.insert(info.id, info.frame);
-        self.show_scratchpad(info.id, grid);
+        self.scratch_windows.insert(name, id);
+        self.frames.insert(id, frame);
+        self.show_scratchpad(id, grid);
         true
     }
 
@@ -1038,30 +1060,39 @@ impl<B: Backend> Manager<B> {
     /// The window of the scratchpad running as `app`, if there is one.
     fn scratchpad_window(&self, name: &str, app: &str) -> Option<WinId> {
         let known = self.scratch_windows.get(name).copied();
-        known.filter(|w| self.apps.contains_key(w)).or_else(|| {
-            let mut windows: Vec<WinId> = self
-                .apps
-                .iter()
-                .filter(|(_, a)| app_matches(app, a))
-                .map(|(w, _)| *w)
-                .collect();
-            windows.sort_unstable();
-            windows.first().copied()
-        })
+        known
+            .filter(|w| self.window_meta.contains_key(w))
+            .or_else(|| {
+                let mut windows: Vec<WinId> = self
+                    .window_meta
+                    .iter()
+                    .filter(|(_, m)| app_matches(app, &m.app))
+                    .map(|(w, _)| *w)
+                    .collect();
+                windows.sort_unstable();
+                windows.first().copied()
+            })
     }
 
-    /// Sends a newly opened window to the Space its app's rule names.
+    /// Sends a newly opened window to the Space its matching rule names.
     /// Returns whether it went.
-    fn send_by_rule(&mut self, id: WinId, app: &str) -> bool {
-        let Some((space, follow)) = self
+    fn send_by_rule(&mut self, id: WinId, meta: &WindowMeta) -> bool {
+        let app = meta.app.as_str();
+        let Some((targets_non_standard, space, follow)) = self
             .config
-            .space_rules
-            .iter()
-            .find(|(a, _, _)| app_matches(a, app))
-            .map(|(_, s, f)| (s.clone(), *f))
+            .space_rule_for(meta)
+            .map(|(m, s, f)| (m.targets_non_standard(), s.to_string(), f))
         else {
             return false;
         };
+        if !meta.tileable && !(targets_non_standard && meta.can_move) {
+            return false;
+        }
+        if matches!(space.as_str(), "current" | "none")
+            && self.config.space_number(&space).is_none()
+        {
+            return false;
+        }
         let (n, sid) = match self.resolve_space(&space) {
             Ok(target) => target,
             Err(e) => {
@@ -1089,6 +1120,17 @@ impl<B: Backend> Manager<B> {
         } else {
             warn!("could not send window {id} of {app} to Space {n}");
             false
+        }
+    }
+
+    /// Reads fresh titles only for windows that emitted `AXTitleChanged` since
+    /// the last read before answering `cberry query` (zero AX I/O when nothing
+    /// changed).
+    fn refresh_query_titles(&mut self) {
+        for (id, title) in self.backend.take_dirty_titles() {
+            if let Some(meta) = self.window_meta.get_mut(&id) {
+                meta.title = title;
+            }
         }
     }
 
@@ -1126,6 +1168,20 @@ impl<B: Backend> Manager<B> {
                 // is down, the user is dragging: the release takes a look.
                 WindowEvent::Moved(_) => {
                     refresh |= self.mover.at_rest() && !self.backend.mouse_down();
+                }
+                // Title changes never re-run layout or Space rules; only
+                // refresh the cached title immediately when a title-based
+                // border-radius rule cares (otherwise `query` reads dirty
+                // titles on demand).
+                WindowEvent::TitleChanged(id) => {
+                    if !self.config.has_title_border_rules() {
+                        continue;
+                    }
+                    if let Some(title) = self.backend.window_title(id)
+                        && let Some(meta) = self.window_meta.get_mut(&id)
+                    {
+                        meta.title = title;
+                    }
                 }
             }
         }
@@ -1390,13 +1446,17 @@ impl<B: Backend> Manager<B> {
     /// user was in before that jump is the one meant.
     fn split_target(&self, id: WinId) -> Option<WinId> {
         const JUMP_SECS: f64 = 0.6;
-        let app = self.apps.get(&id);
+        let app = self.window_meta.get(&id).map(|m| m.app.as_str());
         let jumped = self.focus_moved.filter(|&(prev, at)| {
             self.clock - at < JUMP_SECS
                 && self.tree.contains(prev)
                 && app.is_some()
-                && self.focused.and_then(|f| self.apps.get(&f)) == app
-                && self.apps.get(&prev) != app
+                && self
+                    .focused
+                    .and_then(|f| self.window_meta.get(&f))
+                    .map(|m| m.app.as_str())
+                    == app
+                && self.window_meta.get(&prev).map(|m| m.app.as_str()) != app
         });
         match jumped {
             Some((prev, _)) => Some(prev),
@@ -1702,8 +1762,11 @@ impl<B: Backend> Manager<B> {
             color: self.config.border_color,
             width: self.config.border_width,
             radius: self
-                .config
-                .border_radius_for(self.apps.get(&id).map_or("", String::as_str)),
+                .window_meta
+                .get(&id)
+                .map_or(self.config.border_radius, |m| {
+                    self.config.border_radius_for(m)
+                }),
         })
     }
 
@@ -2632,8 +2695,10 @@ impl<B: Backend> Manager<B> {
                     .filter(|id| !self.is_tiled_anywhere(*id))
                     .filter(|id| {
                         self.floating.contains(id)
-                            || self.apps.get(id).is_some_and(|app| {
-                                self.config.float_apps.iter().any(|a| app_matches(a, app))
+                            || self.window_meta.get(id).is_some_and(|meta| {
+                                self.config
+                                    .float_rule_for(meta)
+                                    .is_some_and(|(_, float)| float)
                             })
                     })
                     .collect();
@@ -2654,8 +2719,18 @@ impl<B: Backend> Manager<B> {
                 self.refresh();
                 self.relayout();
             }
-            Command::Query => return Ok(self.describe()),
-            Command::QueryJson => return Ok(self.describe_json()),
+            Command::Query => {
+                self.refresh_query_titles();
+                return Ok(self.describe());
+            }
+            Command::QueryVerbose => {
+                self.refresh_query_titles();
+                return Ok(self.describe_verbose());
+            }
+            Command::QueryJson => {
+                self.refresh_query_titles();
+                return Ok(self.describe_json());
+            }
             Command::QuerySpaces => return Ok(self.describe_spaces()),
             Command::DaemonVersion => return Ok(format!("{}\n", env!("CARGO_PKG_VERSION"))),
             Command::Bind(None) => {
@@ -2685,9 +2760,9 @@ impl<B: Backend> Manager<B> {
                 self.set_config(config);
                 return Ok(String::new());
             }
-            Command::Rule { float, ref app } => {
+            Command::Rule { float, ref matcher } => {
                 let mut config = self.config.clone();
-                config.set_float_app(app, float);
+                config.set_float_rule(matcher.clone(), float);
                 self.set_config(config);
                 return Ok(String::new());
             }
@@ -2715,10 +2790,10 @@ impl<B: Backend> Manager<B> {
             }
             Command::SpaceRule {
                 ref space,
-                ref app,
+                ref matcher,
                 follow,
             } => {
-                self.config.set_space_rule(app, space, follow);
+                self.config.set_space_rule(matcher.clone(), space, follow);
                 return Ok(String::new());
             }
             Command::Scratchpad {
@@ -2753,12 +2828,22 @@ impl<B: Backend> Manager<B> {
                 }
                 return Ok(String::new());
             }
-            Command::GridRule { grid, ref app } => {
-                self.config.set_grid_rule(app, grid);
+            Command::GridRule { grid, ref matcher } => {
+                self.config.set_grid_rule(matcher.clone(), grid);
                 return Ok(String::new());
             }
-            Command::BorderRadiusRule { radius, ref app } => {
-                self.config.set_border_radius_rule(app, radius);
+            Command::BorderRadiusRule {
+                radius,
+                ref matcher,
+            } => {
+                if matcher.has_title() {
+                    for (id, title) in self.backend.take_dirty_titles() {
+                        if let Some(meta) = self.window_meta.get_mut(&id) {
+                            meta.title = title;
+                        }
+                    }
+                }
+                self.config.set_border_radius_rule(matcher.clone(), radius);
                 return Ok(String::new());
             }
             Command::Send(ref space) => {
@@ -2828,6 +2913,15 @@ impl<B: Backend> Manager<B> {
         Ok(String::new())
     }
 
+    /// The rule that floats window `id`, if any.
+    fn floating_rule_for(&self, id: WinId) -> Option<String> {
+        let meta = self.window_meta.get(&id)?;
+        self.config
+            .float_rule_for(meta)
+            .filter(|(_, float)| *float)
+            .map(|(m, _)| m.to_string())
+    }
+
     /// The windows as a JSON array, in the order of [`Self::describe`].
     pub fn describe_json(&self) -> String {
         let mut ids: Vec<WinId> = self.frames.keys().copied().collect();
@@ -2836,16 +2930,40 @@ impl<B: Backend> Manager<B> {
             .into_iter()
             .map(|id| {
                 let f = self.mover.heading(id).unwrap_or(self.frames[&id]);
-                let app = self.apps.get(&id).map_or("?", String::as_str);
+                let meta = self.window_meta.get(&id);
+                let app = meta.map_or("?", |m| m.app.as_str());
+                let title = meta.map_or("", |m| m.title.as_str());
+                let role = meta.map_or("", |m| m.role.as_str());
+                let subrole = meta.map_or("", |m| m.subrole.as_str());
+                let parent = meta.map_or("", |m| m.parent.as_str());
+                let bundle_id = meta.map_or("", |m| m.bundle_id.as_str());
+                let tileable = meta.is_some_and(|m| m.tileable);
+                let movable = meta.is_some_and(|m| m.movable);
+                let can_move = meta.is_some_and(|m| m.can_move);
+                let can_resize = meta.is_some_and(|m| m.can_resize);
+                let state = self.window_state(id);
+                let rule = if state == "floating" {
+                    self.floating_rule_for(id)
+                        .map_or_else(|| "null".into(), |r| json_string(&r))
+                } else {
+                    "null".into()
+                };
                 format!(
-                    "{{\"id\":{id},\"app\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\
-                     \"state\":\"{}\",\"focused\":{}}}",
+                    "{{\"id\":{id},\"app\":{},\"title\":{},\"role\":{},\"subrole\":{},\
+                     \"parent\":{},\"bundle_id\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\
+                     \"state\":\"{state}\",\"focused\":{},\"tileable\":{tileable},\
+                     \"movable\":{movable},\"can_move\":{can_move},\"can_resize\":{can_resize},\
+                     \"rule\":{rule}}}",
                     json_string(app),
+                    json_string(title),
+                    json_string(role),
+                    json_string(subrole),
+                    json_string(parent),
+                    json_string(bundle_id),
                     f.x,
                     f.y,
                     f.w,
                     f.h,
-                    self.window_state(id),
                     self.focused == Some(id)
                 )
             })
@@ -2897,7 +3015,7 @@ impl<B: Backend> Manager<B> {
         }
     }
 
-    /// One line per window: `id app x,y wxh [tiled|floating] [focused]`.
+    /// One line per window: `id app x,y wxh [tiled|floating] [focused] [title] [rule]`.
     pub fn describe(&self) -> String {
         let mut ids: Vec<WinId> = self.frames.keys().copied().collect();
         ids.sort_unstable();
@@ -2910,26 +3028,102 @@ impl<B: Backend> Manager<B> {
             } else {
                 ""
             };
-            let app = self.apps.get(&id).map_or("?", String::as_str);
+            let meta = self.window_meta.get(&id);
+            let app = meta.map_or("?", |m| m.app.as_str());
+            let title = meta
+                .map(|m| sanitize_inline(&m.title))
+                .filter(|t| !t.is_empty())
+                .map(|t| format!("\t{t}"))
+                .unwrap_or_default();
             // Which `cberry rule float` floats the window, so a rule that
             // does or does not match is easy to see.
             let rule = if state == "floating" {
-                self.config
-                    .float_apps
-                    .iter()
-                    .find(|r| app_matches(r, app))
+                self.floating_rule_for(id)
                     .map(|r| format!("\trule: {r}"))
                     .unwrap_or_default()
             } else {
                 String::new()
             };
             out.push_str(&format!(
-                "{id}\t{app}\t{},{} {}x{}\t{state}{focus}{rule}\n",
+                "{id}\t{app}\t{},{} {}x{}\t{state}{focus}{title}{rule}\n",
                 f.x, f.y, f.w, f.h
             ));
         }
         out
     }
+
+    /// Multi-line inspection view per window with all Accessibility attributes.
+    pub fn describe_verbose(&self) -> String {
+        let mut ids: Vec<WinId> = self.frames.keys().copied().collect();
+        ids.sort_unstable();
+        let mut out = String::new();
+        for (i, id) in ids.into_iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let f = self.mover.heading(id).unwrap_or(self.frames[&id]);
+            let state = self.window_state(id);
+            let focus = if self.focused == Some(id) {
+                " focused"
+            } else {
+                ""
+            };
+            let meta = self.window_meta.get(&id);
+            let app = meta.map_or("?", |m| m.app.as_str());
+            let rule = if state == "floating" {
+                self.floating_rule_for(id)
+                    .map(|r| format!("  rule: {r}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "{id}  {app}  {},{} {}x{}  {state}{focus}{rule}\n",
+                f.x, f.y, f.w, f.h
+            ));
+            if let Some(m) = meta {
+                out.push_str(&format!(
+                    "  title:     {}\n  role:      {}\n  subrole:   {}\n  parent:    {}\n  \
+                     bundle_id: {}\n  tileable:  {}  movable: {}  can_move: {}  can_resize: {}\n",
+                    sanitize_inline(&m.title),
+                    m.role,
+                    m.subrole,
+                    m.parent,
+                    m.bundle_id,
+                    m.tileable,
+                    m.movable,
+                    m.can_move,
+                    m.can_resize,
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Whether `meta` should be tiled according to `config`'s float/tile rules and
+/// the window's AX capabilities.
+fn should_tile_meta(config: &Config, meta: &WindowMeta) -> bool {
+    match config.float_rule_for(meta) {
+        Some((_, true)) => false,
+        Some((matcher, false)) => {
+            meta.tileable || (matcher.targets_non_standard() && meta.can_move && meta.can_resize)
+        }
+        None => meta.tileable,
+    }
+}
+
+/// Flattens tabs and newlines so single-line query output stays aligned.
+fn sanitize_inline(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if matches!(c, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// `text` as a JSON string.
@@ -2966,6 +3160,7 @@ fn zoom_rect(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::config::WindowMatcher;
     use crate::geometry::{Direction, Padding};
     use crate::platform::WindowInfo;
 
@@ -3027,6 +3222,8 @@ pub(crate) mod tests {
         pub border_calls: usize,
         pub swiping: bool,
         pub server_frames: HashMap<WinId, Rect>,
+        pub title_reads: Vec<WinId>,
+        pub dirty_titles: HashSet<WinId>,
     }
 
     impl MockBackend {
@@ -3035,9 +3232,22 @@ pub(crate) mod tests {
                 id,
                 frame: Rect::new(100, 100, 300, 200),
                 app: app.into(),
+                title: String::new(),
+                role: "AXWindow".into(),
+                subrole: "AXStandardWindow".into(),
+                parent: app.into(),
+                bundle_id: String::new(),
                 tileable: true,
                 movable: true,
+                can_move: true,
+                can_resize: true,
             });
+            self.space_of.insert(id, self.active);
+            self.focused = Some(id);
+        }
+        pub fn open_info(&mut self, info: WindowInfo) {
+            let id = info.id;
+            self.windows.push(info);
             self.space_of.insert(id, self.active);
             self.focused = Some(id);
         }
@@ -3071,7 +3281,19 @@ pub(crate) mod tests {
             self.active
         }
         fn take_events(&mut self) -> Vec<WindowEvent> {
-            std::mem::take(&mut self.events)
+            let events = std::mem::take(&mut self.events);
+            for event in &events {
+                match event {
+                    WindowEvent::Destroyed(id) => {
+                        self.dirty_titles.remove(id);
+                    }
+                    WindowEvent::TitleChanged(id) => {
+                        self.dirty_titles.insert(*id);
+                    }
+                    _ => {}
+                }
+            }
+            events
         }
         fn alive_windows(&mut self) -> Option<HashSet<WinId>> {
             Some(self.windows.iter().map(|w| w.id).collect())
@@ -3184,6 +3406,22 @@ pub(crate) mod tests {
         }
         fn window_frame(&mut self, id: WinId) -> Option<Rect> {
             self.windows.iter().find(|w| w.id == id).map(|w| w.frame)
+        }
+        fn window_title(&mut self, id: WinId) -> Option<String> {
+            self.dirty_titles.remove(&id);
+            self.title_reads.push(id);
+            self.windows
+                .iter()
+                .find(|w| w.id == id)
+                .map(|w| w.title.clone())
+        }
+        fn take_dirty_titles(&mut self) -> Vec<(WinId, String)> {
+            let mut dirty: Vec<WinId> = self.dirty_titles.drain().collect();
+            dirty.sort_unstable();
+            dirty
+                .into_iter()
+                .filter_map(|id| self.window_title(id).map(|t| (id, t)))
+                .collect()
         }
         fn server_frame(&mut self, id: WinId) -> Option<Rect> {
             self.server_frames.get(&id).copied()
@@ -3420,7 +3658,7 @@ pub(crate) mod tests {
         // A rule added at runtime floats the windows already tiled.
         m.execute(&Command::Rule {
             float: true,
-            app: "/Webex/".into(),
+            matcher: WindowMatcher::app("/Webex/"),
         })
         .unwrap();
         assert!(!m.tree().contains(1));
@@ -3442,7 +3680,7 @@ pub(crate) mod tests {
         // Taking the rule back tiles them again.
         m.execute(&Command::Rule {
             float: false,
-            app: "/Webex/".into(),
+            matcher: WindowMatcher::app("/Webex/"),
         })
         .unwrap();
         m.refresh();
@@ -4457,8 +4695,7 @@ pub(crate) mod tests {
             id: 50,
             frame: Rect::new(0, 0, 1000, 700),
             app: "borders".into(),
-            tileable: false,
-            movable: false,
+            ..WindowInfo::default()
         });
         m.backend.open(1, "Terminal");
         m.backend.open(2, "Safari");
@@ -5132,7 +5369,7 @@ pub(crate) mod tests {
         let mut m = manager(0.0);
         m.execute(&Command::GridRule {
             grid: [2, 2, 1, 0, 1, 1],
-            app: "Notes".into(),
+            matcher: WindowMatcher::app("Notes"),
         })
         .unwrap();
         m.backend.open(1, "Terminal");
@@ -5322,7 +5559,7 @@ pub(crate) mod tests {
         let mut m = manager(0.0);
         m.execute(&Command::GridRule {
             grid: [4, 4, 3, 3, 1, 1],
-            app: "Hesap Makinesi".into(),
+            matcher: WindowMatcher::app("Hesap Makinesi"),
         })
         .unwrap();
         m.refresh();
@@ -5330,8 +5567,13 @@ pub(crate) mod tests {
             id: 7,
             frame: Rect::new(100, 100, 230, 408),
             app: "Hesap Makinesi".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
             tileable: false,
             movable: true,
+            can_move: true,
+            can_resize: false,
+            ..WindowInfo::default()
         });
         m.refresh();
         // Area 0,25 1000x600: right and bottom edges at 1000 and 625.
@@ -5346,7 +5588,7 @@ pub(crate) mod tests {
         m.refresh();
         m.execute(&Command::GridRule {
             grid: [2, 2, 1, 0, 1, 1],
-            app: "Notes".into(),
+            matcher: WindowMatcher::app("Notes"),
         })
         .unwrap();
         m.refresh();
@@ -5459,17 +5701,25 @@ pub(crate) mod tests {
             .unwrap();
         m.backend.focused = Some(1);
         let start = m.backend().frame(1);
-        let resize = |m: &mut Manager<MockBackend>, cmd: &str| {
-            m.execute(&Command::parse(cmd).unwrap())
-        };
+        let resize =
+            |m: &mut Manager<MockBackend>, cmd: &str| m.execute(&Command::parse(cmd).unwrap());
         resize(&mut m, "resize left 0.1").unwrap();
-        assert_eq!(m.backend().frame(1), Rect::new(start.x, start.y, start.w - 100, start.h));
+        assert_eq!(
+            m.backend().frame(1),
+            Rect::new(start.x, start.y, start.w - 100, start.h)
+        );
         resize(&mut m, "resize up 0.1").unwrap();
-        assert_eq!(m.backend().frame(1), Rect::new(start.x, start.y, start.w - 100, start.h - 60));
+        assert_eq!(
+            m.backend().frame(1),
+            Rect::new(start.x, start.y, start.w - 100, start.h - 60)
+        );
         resize(&mut m, "resize right 0.1").unwrap();
         resize(&mut m, "resize down 0.1").unwrap();
         assert_eq!(m.backend().frame(1), start);
-        assert!(resize(&mut m, "resize down 0.1").is_err(), "the display's bottom");
+        assert!(
+            resize(&mut m, "resize down 0.1").is_err(),
+            "the display's bottom"
+        );
     }
 
     #[test]
@@ -6153,8 +6403,11 @@ pub(crate) mod tests {
         m.refresh();
         assert_eq!(
             run(&mut m, "query --json").unwrap(),
-            "[{\"id\":1,\"app\":\"Term\\\"inal\",\"x\":0,\"y\":25,\"w\":1000,\"h\":600,\
-             \"state\":\"tiled\",\"focused\":true}]\n"
+            "[{\"id\":1,\"app\":\"Term\\\"inal\",\"title\":\"\",\"role\":\"AXWindow\",\
+             \"subrole\":\"AXStandardWindow\",\"parent\":\"Term\\\"inal\",\"bundle_id\":\"\",\
+             \"x\":0,\"y\":25,\"w\":1000,\"h\":600,\"state\":\"tiled\",\"focused\":true,\
+             \"tileable\":true,\"movable\":true,\"can_move\":true,\"can_resize\":true,\
+             \"rule\":null}]\n"
         );
     }
 
@@ -6371,5 +6624,590 @@ pub(crate) mod tests {
         m.backend.swiping = false;
         m.pump();
         assert!(m.backend().border.is_some());
+    }
+
+    #[test]
+    fn precise_rules_separate_little_zen_from_main_zen_window() {
+        let mut m = manager(0.0);
+        run(&mut m, "rule float --app Zen --title /Little Zen/").unwrap();
+        m.refresh();
+
+        m.backend.open_info(WindowInfo {
+            id: 1,
+            frame: Rect::new(50, 50, 800, 600),
+            app: "Zen".into(),
+            title: "GitHub — Zen Browser".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.backend.open_info(WindowInfo {
+            id: 2,
+            frame: Rect::new(200, 120, 500, 400),
+            app: "Zen".into(),
+            title: "Little Zen".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+
+        assert_eq!(m.tree().windows(), vec![1]);
+        assert!(!m.tree().contains(2));
+
+        let compact = run(&mut m, "query").unwrap();
+        assert!(compact.contains("GitHub — Zen Browser"), "{compact}");
+        assert!(
+            compact.contains("rule: --app Zen --title \"/Little Zen/\""),
+            "{compact}"
+        );
+
+        let verbose = run(&mut m, "query --verbose").unwrap();
+        assert!(verbose.contains("role:      AXWindow"), "{verbose}");
+        assert!(verbose.contains("subrole:   AXStandardWindow"), "{verbose}");
+        assert!(verbose.contains("parent:    Zen"), "{verbose}");
+        assert!(
+            verbose.contains("bundle_id: app.zen-browser.zen"),
+            "{verbose}"
+        );
+        assert!(
+            verbose.contains("rule: --app Zen --title \"/Little Zen/\""),
+            "{verbose}"
+        );
+
+        let json = run(&mut m, "query --json").unwrap();
+        assert!(json.contains("\"title\":\"Little Zen\""), "{json}");
+        assert!(
+            json.contains("\"bundle_id\":\"app.zen-browser.zen\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"rule\":\"--app Zen --title \\\"/Little Zen/\\\"\""),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn specific_tile_rule_overrides_broader_float_rule() {
+        let mut m = manager(0.0);
+        run(&mut m, "rule float Zen").unwrap();
+        run(&mut m, "rule tile --app Zen --title /Zen Browser$/").unwrap();
+        m.refresh();
+
+        m.backend.open_info(WindowInfo {
+            id: 1,
+            frame: Rect::new(50, 50, 800, 600),
+            app: "Zen".into(),
+            title: "Docs — Zen Browser".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.backend.open_info(WindowInfo {
+            id: 2,
+            frame: Rect::new(200, 120, 500, 400),
+            app: "Zen".into(),
+            title: "Quick Preview".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+
+        assert_eq!(m.tree().windows(), vec![1]);
+        assert!(!m.tree().contains(2));
+    }
+
+    #[test]
+    fn non_standard_subroles_require_explicit_role_or_subrole_rules() {
+        let mut m = manager(0.0);
+        // App-only grid rule must NOT move/resize transient dialogs.
+        run(&mut m, "rule grid 2:2:1:0:1:1 Zen").unwrap();
+        m.refresh();
+
+        let dialog_frame = Rect::new(120, 140, 320, 240);
+        m.backend.open_info(WindowInfo {
+            id: 10,
+            frame: dialog_frame,
+            app: "Zen".into(),
+            title: "Preferences".into(),
+            role: "AXWindow".into(),
+            subrole: "AXDialog".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: false,
+            movable: false,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+        assert_eq!(m.backend().frame(10), dialog_frame);
+        assert!(m.tree().is_empty());
+
+        // An explicit `--subrole AXDialog` grid rule DOES place new dialogs.
+        run(&mut m, "rule grid 2:2:1:0:1:1 --app Zen --subrole AXDialog").unwrap();
+        m.backend.open_info(WindowInfo {
+            id: 11,
+            frame: dialog_frame,
+            app: "Zen".into(),
+            title: "Little Zen".into(),
+            role: "AXWindow".into(),
+            subrole: "AXDialog".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: false,
+            movable: false,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+        assert_eq!(m.backend().frame(11), Rect::new(500, 25, 500, 300));
+        assert!(m.tree().is_empty());
+
+        // An explicit `rule tile --subrole AXDialog` tiles resizable dialogs,
+        // while leaving non-resizable ones untouched.
+        run(&mut m, "rule tile --app Zen --subrole AXDialog").unwrap();
+        m.backend.open_info(WindowInfo {
+            id: 12,
+            frame: dialog_frame,
+            app: "Zen".into(),
+            title: "Fixed Dialog".into(),
+            role: "AXWindow".into(),
+            subrole: "AXDialog".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: false,
+            movable: false,
+            can_move: true,
+            can_resize: false,
+        });
+        m.refresh();
+        assert!(m.tree().contains(10), "resizable AXDialog is tiled");
+        assert!(!m.tree().contains(12), "fixed-size AXDialog stays untiled");
+    }
+
+    #[test]
+    fn border_radius_rules_match_precise_attributes() {
+        let mut m = manager(0.0);
+        run(&mut m, "config border on").unwrap();
+        run(&mut m, "rule border_radius 4 --app Zen --title /Little/").unwrap();
+        m.backend.open_info(WindowInfo {
+            id: 1,
+            frame: Rect::new(100, 100, 500, 400),
+            app: "Zen".into(),
+            title: "Zen Browser".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+        m.pump();
+        assert_eq!(m.backend().border.unwrap().radius, 12);
+
+        // Title-based border-radius rules refresh live on TitleChanged.
+        m.backend.windows[0].title = "Little Zen".into();
+        m.backend.events.push(WindowEvent::TitleChanged(1));
+        assert!(!m.handle_events());
+        m.pump();
+        assert_eq!(m.backend().border.unwrap().radius, 4);
+    }
+
+    #[test]
+    fn space_rule_current_and_negated_title_keep_little_zen_on_current_space() {
+        // Test 1: `rule space current` overrides a broader `rule space 1 "Zen"` immediately (0ms).
+        let mut m = three_spaces();
+        m.backend.active = 20; // on Space 2
+        m.refresh();
+        run(&mut m, "rule space 1 Zen").unwrap();
+        run(&mut m, "rule space current --app Zen --title /Little Zen$/").unwrap();
+        run(&mut m, "rule float --app Zen --title /Little Zen$/").unwrap();
+
+        m.backend.open_info(WindowInfo {
+            id: 1,
+            frame: Rect::new(50, 50, 800, 600),
+            app: "Zen".into(),
+            title: "Zen Browser".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.backend.open_info(WindowInfo {
+            id: 2,
+            frame: Rect::new(100, 100, 600, 500),
+            app: "Zen".into(),
+            title: "Little Zen".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+        assert_eq!(
+            m.backend().space_of[&1],
+            10,
+            "main Zen moves to Space 1 immediately"
+        );
+        assert_eq!(m.backend().space_of[&2], 20, "Little Zen stays on Space 2");
+        assert!(!m.tree().contains(2), "Little Zen floats on Space 2");
+        assert!(!m.wants_another_look());
+
+        // Test 2: negated `--title "!/Little Zen$/"` excludes Little Zen immediately.
+        let mut m = three_spaces();
+        m.backend.active = 20;
+        m.refresh();
+        run(&mut m, "rule space 1 --app Zen --title !/Little Zen$/").unwrap();
+        run(&mut m, "rule float --app Zen --title /Little Zen$/").unwrap();
+
+        m.backend.open_info(WindowInfo {
+            id: 3,
+            frame: Rect::new(100, 100, 600, 500),
+            app: "Zen".into(),
+            title: "page — Little Zen".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.backend.open_info(WindowInfo {
+            id: 4,
+            frame: Rect::new(50, 50, 800, 600),
+            app: "Zen".into(),
+            title: "Zen Browser".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+        assert_eq!(m.backend().space_of[&3], 20, "Little Zen stays on Space 2");
+        assert!(!m.tree().contains(3), "Little Zen is floated");
+        assert_eq!(
+            m.backend().space_of[&4],
+            10,
+            "main Zen moves to Space 1 immediately"
+        );
+    }
+
+    #[test]
+    fn title_changed_does_not_reapply_rules_and_query_reads_only_dirty() {
+        let mut m = manager(0.0);
+        run(&mut m, "rule float --app Zen --title /Little Zen$/").unwrap();
+        m.backend.open_info(WindowInfo {
+            id: 1,
+            frame: Rect::new(50, 50, 800, 600),
+            app: "Zen".into(),
+            title: "Zen Browser".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.backend.open(2, "Safari");
+        m.refresh();
+        assert!(m.tree().contains(1));
+
+        // Polling `query` with no dirty titles makes zero AXTitle reads.
+        run(&mut m, "query").unwrap();
+        assert!(m.backend().title_reads.is_empty());
+
+        // Switching to a tab whose title matches a float rule never untiles
+        // the window and makes zero AXTitle reads on TitleChanged.
+        m.backend.windows[0].title = "Docs — Little Zen".into();
+        m.backend.events.push(WindowEvent::TitleChanged(1));
+        assert!(!m.handle_events());
+        assert!(m.tree().contains(1), "title change must not untile window");
+        assert!(m.backend().title_reads.is_empty());
+
+        // `cberry query` reads only the dirty window (1), never untouched window (2).
+        let out = run(&mut m, "query").unwrap();
+        assert!(out.contains("Docs — Little Zen"), "{out}");
+        assert_eq!(m.backend().title_reads, vec![1]);
+
+        // A follow-up `query` with no new title changes makes zero reads.
+        m.backend.title_reads.clear();
+        run(&mut m, "query --json").unwrap();
+        assert!(m.backend().title_reads.is_empty());
+    }
+
+    #[test]
+    fn scratchpad_does_not_capture_non_standard_startup_dialog() {
+        let mut m = manager(0.0);
+        run(&mut m, "scratchpad browser Zen 2:2:1:0:1:1").unwrap();
+        m.refresh();
+        // Starting the scratchpad waits for Zen's standard window.
+        run(&mut m, "scratchpad toggle browser").unwrap();
+
+        let dialog_frame = Rect::new(120, 140, 320, 200);
+        m.backend.open_info(WindowInfo {
+            id: 1,
+            frame: dialog_frame,
+            app: "Zen".into(),
+            title: "Profile Picker".into(),
+            role: "AXWindow".into(),
+            subrole: "AXDialog".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: false,
+            movable: false,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+        assert_eq!(
+            m.backend().frame(1),
+            dialog_frame,
+            "dialog must not be captured as scratchpad"
+        );
+
+        // The real AXStandardWindow opens next and IS captured by the scratchpad.
+        m.backend.open_info(WindowInfo {
+            id: 2,
+            frame: Rect::new(50, 50, 800, 600),
+            app: "Zen".into(),
+            title: "New Tab".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+        assert_eq!(
+            m.backend().frame(2),
+            Rect::new(500, 25, 500, 300),
+            "main standard window takes the scratchpad slot"
+        );
+    }
+
+    #[test]
+    fn live_title_rule_flushes_dirty_titles_before_matching() {
+        let mut m = manager(0.0);
+        m.backend.open_info(WindowInfo {
+            id: 1,
+            frame: Rect::new(50, 50, 800, 600),
+            app: "Zen".into(),
+            title: "Home".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.refresh();
+        assert!(m.tree().contains(1));
+
+        // Title changes mark window 1 dirty without reading AXTitle.
+        m.backend.windows[0].title = "Docs — Little Zen".into();
+        m.backend.events.push(WindowEvent::TitleChanged(1));
+        assert!(!m.handle_events());
+        assert!(m.backend().title_reads.is_empty());
+
+        // Adding a live title-based float rule flushes dirty titles and untiles window 1.
+        run(&mut m, "rule float --app Zen --title /Little Zen$/").unwrap();
+        assert!(
+            !m.tree().contains(1),
+            "live title rule must match current dirty title immediately"
+        );
+        assert_eq!(m.backend().title_reads, vec![1]);
+    }
+
+    #[test]
+    fn unrelated_config_change_keeps_manually_tiled_fixed_size_window() {
+        let mut m = manager(0.0);
+        m.backend.open_info(WindowInfo {
+            id: 1,
+            frame: Rect::new(100, 100, 300, 200),
+            app: "SmallTool".into(),
+            title: "Tool".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "SmallTool".into(),
+            bundle_id: String::new(),
+            tileable: false,
+            movable: true,
+            can_move: true,
+            can_resize: false,
+        });
+        m.refresh();
+        assert!(!m.tree().contains(1));
+
+        // User manually tiles the fixed-size window, then changes gap.
+        m.backend.focused = Some(1);
+        run(&mut m, "float").unwrap();
+        assert!(m.tree().contains(1));
+        run(&mut m, "config gap 14").unwrap();
+        assert!(
+            m.tree().contains(1),
+            "changing an unrelated config setting must not undo manual tiling"
+        );
+    }
+
+    #[test]
+    fn grid_rule_keeps_window_on_secondary_display() {
+        let mut m = manager(0.0);
+        let primary = Rect::new(0, 25, 1000, 600);
+        let secondary = Rect::new(1000, 0, 1000, 600);
+        m.backend.displays = vec![
+            Display {
+                frame: Rect::new(0, 0, 1000, 625),
+                area: primary,
+                space: 10,
+            },
+            Display {
+                frame: secondary,
+                area: secondary,
+                space: 20,
+            },
+        ];
+        m.backend.display_spaces = vec![vec![10], vec![20]];
+        m.backend.active = 10;
+        run(
+            &mut m,
+            "rule grid 2:2:1:0:1:1 --app Zen --title /Little Zen$/",
+        )
+        .unwrap();
+        m.refresh();
+
+        m.backend.open(1, "Terminal");
+        m.backend.space_of.insert(1, 10);
+        m.backend.focused = Some(1);
+        m.refresh();
+
+        m.backend.windows.push(WindowInfo {
+            id: 2,
+            frame: Rect::new(1100, 100, 500, 400),
+            app: "Zen".into(),
+            title: "Docs — Little Zen".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.backend.space_of.insert(2, 20);
+        m.refresh();
+        assert_eq!(
+            m.backend().frame(2),
+            Rect::new(1500, 0, 500, 300),
+            "grid cell must be computed on secondary display, not primary"
+        );
+    }
+
+    #[test]
+    fn immediate_app_only_space_rule_uses_focused_display_like_origin_master() {
+        let mut m = manager(0.0);
+        let left = Rect::new(0, 25, 1000, 600);
+        let right = Rect::new(1000, 0, 1000, 600);
+        m.backend.displays = vec![
+            Display {
+                frame: Rect::new(0, 0, 1000, 625),
+                area: left,
+                space: 10,
+            },
+            Display {
+                frame: right,
+                area: right,
+                space: 20,
+            },
+        ];
+        m.backend.display_spaces = vec![vec![10, 11], vec![20, 21]];
+        m.backend.active = 20;
+        run(&mut m, "rule space 2 Terminal").unwrap();
+        m.refresh();
+
+        m.backend.windows.push(WindowInfo {
+            id: 1,
+            frame: Rect::new(1100, 100, 500, 400),
+            app: "Safari".into(),
+            title: "Home".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Safari".into(),
+            bundle_id: String::new(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.backend.space_of.insert(1, 20);
+        m.backend.focused = Some(1);
+        m.refresh();
+
+        m.backend.windows.push(WindowInfo {
+            id: 2,
+            frame: Rect::new(100, 100, 600, 500),
+            app: "Terminal".into(),
+            title: "shell".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Terminal".into(),
+            bundle_id: String::new(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        });
+        m.backend.space_of.insert(2, 10);
+        m.refresh();
+        assert_eq!(
+            m.backend().space_of[&2],
+            21,
+            "immediate app-only Space rule must keep origin/master focused-display resolution"
+        );
     }
 }

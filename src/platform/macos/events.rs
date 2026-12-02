@@ -212,3 +212,24 @@ pub fn main_screen_frame_rate() -> Option<f64> {
         rate
     }
 }
+
+/// The bundle identifier of `pid` (e.g. `"app.zen-browser.zen"`), if known.
+pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let class = objc_getClass(c"NSRunningApplication".as_ptr());
+        let app: Id = if class.is_null() {
+            ptr::null_mut()
+        } else {
+            msg!(class, "runningApplicationWithProcessIdentifier:", pid => i32; -> Id)
+        };
+        let id = if app.is_null() {
+            None
+        } else {
+            let ns_id: Id = msg!(app, "bundleIdentifier"; -> Id);
+            super::string_value(ns_id.cast())
+        };
+        objc_autoreleasePoolPop(pool);
+        id
+    }
+}

@@ -41,11 +41,15 @@ cberry config mouse_follows_focus off
 # Focus (and raise) the window the pointer rests on.
 cberry config focus_follows_mouse off
 
-# Apps that are never tiled. Use the names `cberry query` shows; on a
-# non-English Mac they are localized (e.g. "Sistem Ayarları").
+# Apps that are never tiled. Use `cberry query --verbose` to inspect each
+# window's app, title, role, subrole, parent and bundle_id. On a non-English
+# Mac app names are localized (e.g. "Sistem Ayarları").
 cberry rule float "System Settings"
 cberry rule float "Calculator"
 cberry rule float "Archive Utility"
+# Precise rules can combine --app, --title, --role, --subrole, --parent and --bundle-id:
+# cberry rule float --app "Zen" --title "/Little Zen/"
+# cberry rule grid 6:6:1:1:4:4 --app "Zen" --subrole AXDialog
 
 # Names for Spaces (numbered from 1, as in Mission Control), and apps whose
 # new windows go to a Space, by number or name. `cberry label` lists them.

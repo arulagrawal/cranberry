@@ -9,18 +9,77 @@ use crate::geometry::Rect;
 #[cfg(any(target_os = "macos", cberry_check_macos))]
 pub mod macos;
 
-#[derive(Clone, Debug, PartialEq)]
+/// Accessibility and application attributes of a window, used for rule
+/// matching and `cberry query`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowMeta {
+    /// Owning application's name (CoreGraphics `kCGWindowOwnerName`).
+    pub app: String,
+    /// Window title (`AXTitle`).
+    pub title: String,
+    /// Accessibility role (`AXRole`, e.g. `"AXWindow"`).
+    pub role: String,
+    /// Accessibility subrole (`AXSubrole`, e.g. `"AXStandardWindow"`, `"AXDialog"`).
+    pub subrole: String,
+    /// Parent `AXApplication`'s title (`AXParent` -> `AXTitle`).
+    pub parent: String,
+    /// Owning application's bundle identifier (e.g. `"app.zen-browser.zen"`).
+    pub bundle_id: String,
+    /// Default tiling eligibility (`AXStandardWindow`, not fullscreen, movable & resizable).
+    pub tileable: bool,
+    /// Default standard-window movability (`AXStandardWindow`, not fullscreen, movable).
+    pub movable: bool,
+    /// Raw AX movability: not fullscreen and `AXPosition` is settable (any subrole).
+    pub can_move: bool,
+    /// Raw AX resizability: not fullscreen and `AXSize` is settable (any subrole).
+    pub can_resize: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct WindowInfo {
     pub id: WinId,
     pub frame: Rect,
-    /// Owning application's name.
+    /// Owning application's name (CoreGraphics `kCGWindowOwnerName`).
     pub app: String,
+    /// Window title (`AXTitle`).
+    pub title: String,
+    /// Accessibility role (`AXRole`, e.g. `"AXWindow"`).
+    pub role: String,
+    /// Accessibility subrole (`AXSubrole`, e.g. `"AXStandardWindow"`, `"AXDialog"`).
+    pub subrole: String,
+    /// Parent `AXApplication`'s title (`AXParent` -> `AXTitle`).
+    pub parent: String,
+    /// Owning application's bundle identifier (e.g. `"app.zen-browser.zen"`).
+    pub bundle_id: String,
     /// A normal, resizable document window (not a dialog, sheet, panel,
     /// minimized or fullscreen window).
     pub tileable: bool,
     /// A normal window cberry can move, though perhaps not resize (a
     /// fixed-size one such as Calculator). Every tileable window is movable.
     pub movable: bool,
+    /// Raw AX movability: not fullscreen and `AXPosition` is settable (any subrole).
+    pub can_move: bool,
+    /// Raw AX resizability: not fullscreen and `AXSize` is settable (any subrole).
+    pub can_resize: bool,
+}
+
+impl WindowInfo {
+    /// Converts this snapshot into the metadata used for rule matching and
+    /// `cberry query` without cloning its strings.
+    pub fn into_meta(self) -> WindowMeta {
+        WindowMeta {
+            app: self.app,
+            title: self.title,
+            role: self.role,
+            subrole: self.subrole,
+            parent: self.parent,
+            bundle_id: self.bundle_id,
+            tileable: self.tileable,
+            movable: self.movable,
+            can_move: self.can_move,
+            can_resize: self.can_resize,
+        }
+    }
 }
 
 /// A display cberry tiles, as of the last look.
@@ -140,6 +199,16 @@ pub trait Backend {
     /// A window's current frame, read right now (cheap enough for every frame).
     fn window_frame(&mut self, _id: WinId) -> Option<Rect> {
         None
+    }
+    /// A window's current title (`AXTitle`), read on demand for a single
+    /// window (used when `TitleChanged` fires).
+    fn window_title(&mut self, _id: WinId) -> Option<String> {
+        None
+    }
+    /// Reads fresh titles only for windows whose `AXTitleChanged` fired since
+    /// their last read (used by `cberry query` so unchanged polls do no AX I/O).
+    fn take_dirty_titles(&mut self) -> Vec<(WinId, String)> {
+        Vec::new()
     }
     /// Where the window server has a window right now: quick and exact, even
     /// while its app is dragged around by the user.
@@ -268,6 +337,8 @@ pub enum WindowEvent {
     /// The window was moved or resized: by the user, by its app, or by cberry
     /// itself.
     Moved(WinId),
+    /// The window's Accessibility title (`AXTitle`) changed.
+    TitleChanged(WinId),
 }
 
 /// The ring around the focused window.

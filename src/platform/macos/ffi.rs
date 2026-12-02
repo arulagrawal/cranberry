@@ -95,6 +95,8 @@ unsafe extern "C" {
         encoding: u32,
         is_external_representation: Boolean,
     ) -> CFStringRef;
+    pub fn CFStringGetLength(s: CFStringRef) -> CFIndex;
+    pub fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
     pub fn CFStringGetCString(
         s: CFStringRef,
         buffer: *mut c_char,

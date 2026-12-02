@@ -38,7 +38,11 @@ fn cberryrc_configures_the_daemon() {
     let rc = dir.join("cberryrc");
     std::fs::write(
         &rc,
-        "cberry config gap 20\ncberry config padding 0\ncberry config animation 0\ncberry rule float Notes\n",
+        "cberry config gap 20\n\
+         cberry config padding 0\n\
+         cberry config animation 0\n\
+         cberry rule float Notes\n\
+         cberry rule float --app \"Zen\" --title \"\"\n",
     )
     .unwrap();
 
@@ -59,13 +63,25 @@ fn cberryrc_configures_the_daemon() {
     let fake = Fake::default();
     {
         let mut w = fake.0.lock().unwrap();
-        for (id, app) in [(1, "Terminal"), (2, "Safari"), (3, "Notes")] {
+        for (id, app, title) in [
+            (1, "Terminal", "zsh"),
+            (2, "Safari", "Docs"),
+            (3, "Notes", "Quick Note"),
+            (4, "Zen", ""),
+        ] {
             w.push(WindowInfo {
                 id,
                 frame: Rect::new(50, 50, 200, 200),
                 app: app.into(),
+                title: title.into(),
+                role: "AXWindow".into(),
+                subrole: "AXStandardWindow".into(),
+                parent: app.into(),
+                bundle_id: format!("com.example.{}", app.to_lowercase()),
                 tileable: true,
                 movable: true,
+                can_move: true,
+                can_resize: true,
             });
         }
     }
@@ -96,6 +112,25 @@ fn cberryrc_configures_the_daemon() {
     }
     assert_eq!(frame(1), Rect::new(0, 0, 490, 600));
     assert_eq!(frame(3), Rect::new(50, 50, 200, 200), "Notes is floating");
+    assert_eq!(
+        frame(4),
+        Rect::new(50, 50, 200, 200),
+        "untitled Zen window is floating"
+    );
+
+    // Inspect windows with `cberry query --verbose`.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cberry"))
+        .args(["query", "--verbose"])
+        .output()
+        .unwrap();
+    let verbose = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(verbose.contains("subrole:   AXStandardWindow"), "{verbose}");
+    assert!(verbose.contains("bundle_id: com.example.zen"), "{verbose}");
+    assert!(
+        verbose.contains("rule: --app Zen --title \"\""),
+        "{verbose}"
+    );
 
     // Live change from the command line, like a user in a terminal.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_cberry"))
