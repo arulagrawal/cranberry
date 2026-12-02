@@ -33,7 +33,7 @@
 
 | Command | What it does |
 |---|---|
-| `cberry space <space>` | Switch to a Space: a number, a label, `next`, `prev` or `recent` |
+| `cberry space <space> [--skip-empty]` | Switch to a Space: a number, a label, `next`, `prev` or `recent` (`--skip-empty` skips empty Spaces for `next`/`prev`, wrapping around) |
 | `cberry send <space>` | Move the focused window to a Space, by the same names |
 | `cberry send-display <next\|prev\|n>` | Move the focused window to another display |
 | `cberry label [<n> <name>]` | Name Space `n`; alone, list the Spaces |

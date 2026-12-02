@@ -274,12 +274,25 @@ const VISIBLE_ALPHA: f64 = 0.5;
 /// limits them to the active Space; otherwise windows on every Space,
 /// minimised and hidden ones included, are listed.
 fn cg_windows(on_screen_only: bool) -> Vec<CgWindow> {
-    let mut out = Vec::new();
     let options = if on_screen_only {
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
     } else {
         kCGWindowListOptionAll
     };
+    cg_windows_with(options, on_screen_only)
+}
+
+/// Normal opaque layer-0 windows across all Spaces (excluding desktop elements)
+/// used to detect non-empty Spaces even when a Space has not been visited yet.
+fn cg_windows_for_occupancy() -> Vec<CgWindow> {
+    cg_windows_with(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
+        true,
+    )
+}
+
+fn cg_windows_with(options: CGWindowListOption, filter_alpha: bool) -> Vec<CgWindow> {
+    let mut out = Vec::new();
     let own_pid = std::process::id() as i64;
     unsafe {
         let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID);
@@ -309,7 +322,7 @@ fn cg_windows(on_screen_only: bool) -> Vec<CgWindow> {
             // A closing window fades out, and stays listed until it is
             // fully transparent: about a third of a second, though it is
             // out of sight after the first tenth.
-            if on_screen_only && f64_value(get(kCGWindowAlpha)).is_some_and(|a| a < VISIBLE_ALPHA) {
+            if filter_alpha && f64_value(get(kCGWindowAlpha)).is_some_and(|a| a < VISIBLE_ALPHA) {
                 continue;
             }
             let mut bounds = CGRect::default();
@@ -1516,6 +1529,37 @@ impl MacBackend {
     fn ax_frame(&self, element: AXUIElementRef) -> Option<Rect> {
         read_frame(element, &self.names.position, &self.names.size)
     }
+
+    /// The Space id of `id`. When `exclude_sticky` is true, windows shown on
+    /// more than one Space ("all desktops") are ignored so they do not make
+    /// every empty Space look occupied.
+    fn window_space(&self, id: WinId, exclude_sticky: bool) -> Option<u64> {
+        unsafe {
+            let wid = i64::from(id);
+            let number = Cf::owned(CFNumberCreate(
+                ptr::null(),
+                kCFNumberSInt64Type,
+                (&raw const wid).cast(),
+            ))?;
+            let value = number.ptr();
+            let array = Cf::owned(CFArrayCreate(
+                ptr::null(),
+                &raw const value,
+                1,
+                &raw const kCFTypeArrayCallBacks,
+            ))?;
+            let spaces = Cf::owned(CGSCopySpacesForWindows(
+                self.connection,
+                kCGSAllSpacesMask,
+                array.ptr(),
+            ))?;
+            let count = CFArrayGetCount(spaces.ptr());
+            if count == 0 || (exclude_sticky && count > 1) {
+                return None;
+            }
+            i64_value(CFArrayGetValueAtIndex(spaces.ptr(), 0)).map(|s| s as u64)
+        }
+    }
 }
 
 impl Backend for MacBackend {
@@ -1736,41 +1780,32 @@ impl Backend for MacBackend {
     fn window_spaces(&mut self, ids: &[WinId]) -> HashMap<WinId, u64> {
         let mut out = HashMap::with_capacity(ids.len());
         for &id in ids {
-            unsafe {
-                let wid = i64::from(id);
-                let Some(number) = Cf::owned(CFNumberCreate(
-                    ptr::null(),
-                    kCFNumberSInt64Type,
-                    (&raw const wid).cast(),
-                )) else {
-                    continue;
-                };
-                let value = number.ptr();
-                let Some(array) = Cf::owned(CFArrayCreate(
-                    ptr::null(),
-                    &raw const value,
-                    1,
-                    &raw const kCFTypeArrayCallBacks,
-                )) else {
-                    continue;
-                };
-                let Some(spaces) = Cf::owned(CGSCopySpacesForWindows(
-                    self.connection,
-                    kCGSAllSpacesMask,
-                    array.ptr(),
-                )) else {
-                    continue;
-                };
-                // A window on several Spaces ("all desktops") counts as on the
-                // first; minimised windows and hidden apps are on none.
-                if CFArrayGetCount(spaces.ptr()) > 0
-                    && let Some(space) = i64_value(CFArrayGetValueAtIndex(spaces.ptr(), 0))
-                {
-                    out.insert(id, space as u64);
-                }
+            if let Some(space) = self.window_space(id, false) {
+                out.insert(id, space);
             }
         }
         out
+    }
+
+    fn occupied_space_windows(&mut self) -> Option<HashMap<WinId, u64>> {
+        const MIN_WINDOW_SIZE: i32 = 50;
+        let mut out = HashMap::new();
+        for w in cg_windows_for_occupancy() {
+            if w.frame.w < MIN_WINDOW_SIZE || w.frame.h < MIN_WINDOW_SIZE {
+                continue;
+            }
+            if let Some(tracked) = self.windows.get(&w.id)
+                && !tracked.tileable
+                && !tracked.movable
+                && !tracked.can_move
+            {
+                continue;
+            }
+            if let Some(space) = self.window_space(w.id, true) {
+                out.insert(w.id, space);
+            }
+        }
+        Some(out)
     }
 
     fn spaces(&mut self) -> Vec<u64> {

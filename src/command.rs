@@ -97,8 +97,9 @@ pub enum Command {
     Send(String),
     /// Move the focused window into another display's layout.
     SendDisplay(DisplayTarget),
-    /// Switch to a Space, by number or label.
-    Space(String),
+    /// Switch to a Space, by number, label, `next`, `prev`, or `recent`.
+    /// With `skip_empty`, `next` and `prev` skip empty Spaces (wrapping around).
+    Space { space: String, skip_empty: bool },
     /// Tile a Space's windows (`float: false`) or leave them alone.
     Layout { space: String, float: bool },
     /// Add a keyboard shortcut line; `None` lists them.
@@ -131,7 +132,8 @@ commands:
   raise-floating                           bring floating windows to the front
   grid <r:c:x:y:w:h>                       float the focused window at a grid cell,
                                            e.g. grid 6:6:1:1:4:4 (centred)
-  space <space>                            switch to a Space, also next, prev or recent
+  space <space> [--skip-empty]             switch to a Space, also next, prev or recent
+                                           (--skip-empty skips empty Spaces for next/prev)
   layout <space> <bsp|float>               tile a Space, or leave its windows be
   send <space>                             move the focused window to a Space, also next,
                                            prev or recent
@@ -257,12 +259,32 @@ impl Command {
                     },
                 })
             }
-            Some("space") => Command::Space(
-                words
-                    .get(1)
-                    .ok_or("space: missing Space number or label")?
-                    .to_string(),
-            ),
+            Some("space") => {
+                let mut space: Option<&str> = None;
+                let mut skip_empty = false;
+                for &w in &words[1..] {
+                    if w == "--skip-empty" {
+                        if skip_empty {
+                            return Err("space: duplicate --skip-empty".into());
+                        }
+                        skip_empty = true;
+                    } else if w.starts_with("--") {
+                        return Err(format!("space: unknown option '{w}'"));
+                    } else if space.is_none() {
+                        space = Some(w);
+                    } else {
+                        return Err("too many arguments for 'space'".into());
+                    }
+                }
+                let space = space.ok_or("space: missing Space number or label")?;
+                if skip_empty && !matches!(space, "next" | "prev") {
+                    return Err("space: --skip-empty only applies to next and prev".into());
+                }
+                return Ok(Command::Space {
+                    space: space.to_string(),
+                    skip_empty,
+                });
+            }
             Some("layout") => {
                 let space = words
                     .get(1)
@@ -335,8 +357,7 @@ impl Command {
             | Command::QueryJson
             | Command::QuerySpaces
             | Command::Send(_)
-            | Command::SendDisplay(_)
-            | Command::Space(_) => 2,
+            | Command::SendDisplay(_) => 2,
             Command::Resize(..) | Command::Label(_) | Command::Layout { .. } => 3,
             _ => 1,
         };
@@ -718,9 +739,31 @@ mod tests {
         assert!(Command::parse("send 3 now").is_err());
         assert_eq!(
             Command::parse("space web"),
-            Ok(Command::Space("web".into()))
+            Ok(Command::Space {
+                space: "web".into(),
+                skip_empty: false,
+            })
+        );
+        assert_eq!(
+            Command::parse("space next --skip-empty"),
+            Ok(Command::Space {
+                space: "next".into(),
+                skip_empty: true,
+            })
+        );
+        assert_eq!(
+            Command::parse("space --skip-empty prev"),
+            Ok(Command::Space {
+                space: "prev".into(),
+                skip_empty: true,
+            })
         );
         assert!(Command::parse("space").is_err());
+        assert!(Command::parse("space 2 --skip-empty").is_err());
+        assert!(Command::parse("space recent --skip-empty").is_err());
+        assert!(Command::parse("space next --skip-empty --skip-empty").is_err());
+        assert!(Command::parse("space next --unknown").is_err());
+        assert!(Command::parse("space next prev").is_err());
         assert_eq!(
             Command::parse("layout coding float"),
             Ok(Command::Layout {

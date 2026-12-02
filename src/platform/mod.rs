@@ -151,6 +151,12 @@ pub trait Backend {
         let space = self.active_space();
         ids.iter().map(|&id| (id, space)).collect()
     }
+    /// Non-minimised, non-sticky layer-0 windows across all Spaces (including
+    /// Spaces not yet visited) mapped to their Space id. Returning `None`
+    /// falls back to the windows `Manager` already tracks.
+    fn occupied_space_windows(&mut self) -> Option<HashMap<WinId, u64>> {
+        None
+    }
     /// The window with keyboard focus, if any.
     fn focused_window(&mut self) -> Option<WinId>;
     /// The usable area of the display (menu bar and Dock excluded).
