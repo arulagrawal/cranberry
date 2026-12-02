@@ -72,11 +72,20 @@ fn string_value(v: CFTypeRef) -> Option<String> {
             buf.as_mut_ptr(),
             buf.len() as CFIndex,
             kCFStringEncodingUTF8,
-        ) == 0
+        ) != 0
         {
+            return Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned());
+        }
+        let len = CFStringGetLength(v);
+        let max = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
+        if max <= 0 {
             return None;
         }
-        Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+        let mut heap = vec![0 as c_char; max as usize];
+        if CFStringGetCString(v, heap.as_mut_ptr(), max, kCFStringEncodingUTF8) == 0 {
+            return None;
+        }
+        Some(CStr::from_ptr(heap.as_ptr()).to_string_lossy().into_owned())
     }
 }
 
@@ -114,7 +123,10 @@ struct Names {
     windows: Cf,
     position: Cf,
     size: Cf,
+    title: Cf,
+    role: Cf,
     subrole: Cf,
+    parent: Cf,
     standard_window: &'static str,
     fullscreen: Cf,
     focused_application: Cf,
@@ -134,6 +146,7 @@ struct Names {
     app_activated: Cf,
     window_moved: Cf,
     window_resized: Cf,
+    title_changed: Cf,
 }
 
 impl Names {
@@ -142,7 +155,10 @@ impl Names {
             windows: cfstring("AXWindows"),
             position: cfstring("AXPosition"),
             size: cfstring("AXSize"),
+            title: cfstring("AXTitle"),
+            role: cfstring("AXRole"),
             subrole: cfstring("AXSubrole"),
+            parent: cfstring("AXParent"),
             standard_window: "AXStandardWindow",
             fullscreen: cfstring("AXFullScreen"),
             focused_application: cfstring("AXFocusedApplication"),
@@ -162,6 +178,7 @@ impl Names {
             app_activated: cfstring("AXApplicationActivated"),
             window_moved: cfstring("AXWindowMoved"),
             window_resized: cfstring("AXWindowResized"),
+            title_changed: cfstring("AXTitleChanged"),
         }
     }
 }
@@ -1023,10 +1040,12 @@ thread_local! {
 }
 
 /// `refcon` tags: a window's destruction carries its id; a move or resize
-/// carries `MOVED_TAG` and the id; anything else (a window opened, focus,
-/// minimise, restore, hide, show) only asks for a fresh look.
+/// carries `MOVED_TAG` and the id; a title change carries `TITLE_TAG` and the
+/// id; anything else (a window opened, focus, minimise, restore, hide, show)
+/// only asks for a fresh look.
 const CHANGED_TAG: usize = 1 << 40;
 const MOVED_TAG: usize = 1 << 41;
+const TITLE_TAG: usize = 1 << 42;
 
 unsafe extern "C" fn ax_callback(
     _observer: AXObserverRef,
@@ -1039,6 +1058,8 @@ unsafe extern "C" fn ax_callback(
         WindowEvent::Changed
     } else if tag & MOVED_TAG != 0 {
         WindowEvent::Moved((tag & !MOVED_TAG) as WinId)
+    } else if tag & TITLE_TAG != 0 {
+        WindowEvent::TitleChanged((tag & !TITLE_TAG) as WinId)
     } else {
         WindowEvent::Destroyed(tag as WinId)
     };
@@ -1049,6 +1070,7 @@ unsafe extern "C" fn ax_callback(
 struct AppHandle {
     element: Cf,
     observer: Option<Cf>,
+    bundle_id: String,
     /// Every app-wide notification is registered. An app still starting up
     /// may refuse them; they are tried again for a while.
     watching: bool,
@@ -1117,8 +1139,23 @@ enum Step {
 struct TrackedWindow {
     element: Cf,
     pid: i32,
+    title: String,
+    role: String,
+    subrole: String,
+    parent: String,
     tileable: bool,
     movable: bool,
+    can_move: bool,
+    can_resize: bool,
+}
+
+struct Classification {
+    role: String,
+    subrole: String,
+    tileable: bool,
+    movable: bool,
+    can_move: bool,
+    can_resize: bool,
 }
 
 /// How many polls to keep looking for the AX element of a new CG window
@@ -1134,6 +1171,8 @@ pub struct MacBackend {
     apps: HashMap<i32, AppHandle>,
     windows: HashMap<WinId, TrackedWindow>,
     lookups: HashMap<WinId, u8>,
+    /// Windows that emitted `AXTitleChanged` since their last title read.
+    dirty_titles: HashSet<WinId>,
     display: Rect,
     /// The frames of the displays tiled, the main one first.
     tiled: Vec<Rect>,
@@ -1195,6 +1234,7 @@ impl MacBackend {
             apps: HashMap::new(),
             windows: HashMap::new(),
             lookups: HashMap::new(),
+            dirty_titles: HashSet::new(),
             display: Rect::default(),
             tiled: Vec::new(),
             alive: HashSet::new(),
@@ -1244,11 +1284,13 @@ impl MacBackend {
             if !watching {
                 debug!("pid {pid} is not ready to be watched yet");
             }
+            let bundle_id = events::bundle_id_for_pid(pid).unwrap_or_default();
             self.apps.insert(
                 pid,
                 AppHandle {
                     element: app,
                     observer,
+                    bundle_id,
                     watching,
                     tries: 1,
                 },
@@ -1331,12 +1373,35 @@ impl MacBackend {
                 let Some(element) = Cf::retained(element) else {
                     continue;
                 };
-                let (tileable, movable) = self.classify(element.ptr());
-                debug!("tracking window {id} (pid {pid}, tileable {tileable}, movable {movable})");
+                let cls = self.classify(element.ptr());
+                let title = copy_attr(element.ptr(), &self.names.title)
+                    .and_then(|v| string_value(v.ptr()))
+                    .unwrap_or_default();
+                let parent = copy_attr(element.ptr(), &self.names.parent)
+                    .and_then(|p| copy_attr(p.ptr(), &self.names.title))
+                    .and_then(|v| string_value(v.ptr()))
+                    .or_else(|| {
+                        copy_attr(app, &self.names.title).and_then(|v| string_value(v.ptr()))
+                    })
+                    .unwrap_or_default();
+                debug!(
+                    "tracking window {id} (pid {pid}, role {}, subrole {}, parent {:?}, title {:?}, \
+                     tileable {}, movable {}, can_move {}, can_resize {})",
+                    cls.role,
+                    cls.subrole,
+                    parent,
+                    title,
+                    cls.tileable,
+                    cls.movable,
+                    cls.can_move,
+                    cls.can_resize
+                );
                 if let Some(obs) = self.apps.get(&pid).and_then(|a| a.observer.as_ref()) {
                     observe(obs, element.ptr(), &self.names.destroyed, id as usize);
                     observe(obs, element.ptr(), &self.names.miniaturized, CHANGED_TAG);
                     observe(obs, element.ptr(), &self.names.deminiaturized, CHANGED_TAG);
+                    let title_tag = TITLE_TAG | id as usize;
+                    observe(obs, element.ptr(), &self.names.title_changed, title_tag);
                     let moved = MOVED_TAG | id as usize;
                     observe(obs, element.ptr(), &self.names.window_moved, moved);
                     observe(obs, element.ptr(), &self.names.window_resized, moved);
@@ -1346,28 +1411,55 @@ impl MacBackend {
                     TrackedWindow {
                         element,
                         pid,
-                        tileable,
-                        movable,
+                        title,
+                        role: cls.role,
+                        subrole: cls.subrole,
+                        parent,
+                        tileable: cls.tileable,
+                        movable: cls.movable,
+                        can_move: cls.can_move,
+                        can_resize: cls.can_resize,
                     },
                 );
             }
         }
     }
 
-    /// Whether a window can be tiled (moved and resized), and whether it
-    /// can at least be moved. Only standard, non-fullscreen windows count.
-    fn classify(&self, element: AXUIElementRef) -> (bool, bool) {
-        let subrole = copy_attr(element, &self.names.subrole).and_then(|v| string_value(v.ptr()));
-        if subrole.as_deref() != Some(self.names.standard_window) {
-            return (false, false);
-        }
+    /// Reads role/subrole and whether a window can be moved and resized.
+    /// Only standard, non-fullscreen windows count as `tileable`/`movable` by
+    /// default; raw `can_move`/`can_resize` are reported for explicit rules.
+    fn classify(&self, element: AXUIElementRef) -> Classification {
+        let role = copy_attr(element, &self.names.role)
+            .and_then(|v| string_value(v.ptr()))
+            .unwrap_or_default();
+        let subrole = copy_attr(element, &self.names.subrole)
+            .and_then(|v| string_value(v.ptr()))
+            .unwrap_or_default();
         if copy_attr(element, &self.names.fullscreen).and_then(|v| bool_value(v.ptr()))
             == Some(true)
         {
-            return (false, false);
+            return Classification {
+                role,
+                subrole,
+                tileable: false,
+                movable: false,
+                can_move: false,
+                can_resize: false,
+            };
         }
-        let movable = is_settable(element, &self.names.position);
-        (movable && is_settable(element, &self.names.size), movable)
+        let can_move = is_settable(element, &self.names.position);
+        let can_resize = is_settable(element, &self.names.size);
+        let standard = subrole == self.names.standard_window;
+        let movable = standard && can_move;
+        let tileable = movable && can_resize;
+        Classification {
+            role,
+            subrole,
+            tileable,
+            movable,
+            can_move,
+            can_resize,
+        }
     }
 }
 
@@ -1454,6 +1546,7 @@ impl Backend for MacBackend {
         let alive = &self.alive;
         self.windows.retain(|id, _| alive.contains(id));
         self.lookups.retain(|id, _| present.contains(id));
+        self.dirty_titles.retain(|id| alive.contains(id));
         // An app is watched for as long as it runs, windows or not: with no
         // polling, a window it opens later is only seen through its observer.
         self.apps.retain(|pid, _| process_alive(*pid));
@@ -1488,13 +1581,26 @@ impl Backend for MacBackend {
                 let (cx, cy) = w.frame.center();
                 let on_tiled_display =
                     tiled.is_empty() || tiled.iter().any(|d| d.contains_point(cx, cy));
-                let tracked = self.windows.get(&w.id).filter(|_| on_tiled_display);
+                let known = self.windows.get(&w.id);
+                let tracked = known.filter(|_| on_tiled_display);
+                let bundle_id = self
+                    .apps
+                    .get(&w.pid)
+                    .map(|a| a.bundle_id.clone())
+                    .unwrap_or_default();
                 WindowInfo {
                     id: w.id,
                     frame: w.frame,
                     app: w.app,
+                    title: known.map(|t| t.title.clone()).unwrap_or_default(),
+                    role: known.map(|t| t.role.clone()).unwrap_or_default(),
+                    subrole: known.map(|t| t.subrole.clone()).unwrap_or_default(),
+                    parent: known.map(|t| t.parent.clone()).unwrap_or_default(),
+                    bundle_id,
                     tileable: tracked.is_some_and(|t| t.tileable),
                     movable: tracked.is_some_and(|t| t.movable),
+                    can_move: tracked.is_some_and(|t| t.can_move),
+                    can_resize: tracked.is_some_and(|t| t.can_resize),
                 }
             })
             .collect()
@@ -1827,6 +1933,26 @@ impl Backend for MacBackend {
         self.ax_frame(element)
     }
 
+    fn window_title(&mut self, id: WinId) -> Option<String> {
+        self.dirty_titles.remove(&id);
+        let tracked = self.windows.get_mut(&id)?;
+        let title = copy_attr(tracked.element.ptr(), &self.names.title)
+            .and_then(|v| string_value(v.ptr()))?;
+        tracked.title = title.clone();
+        Some(title)
+    }
+
+    fn take_dirty_titles(&mut self) -> Vec<(WinId, String)> {
+        let dirty: Vec<WinId> = self.dirty_titles.drain().collect();
+        let mut out = Vec::with_capacity(dirty.len());
+        for id in dirty {
+            if let Some(title) = self.window_title(id) {
+                out.push((id, title));
+            }
+        }
+        out
+    }
+
     fn server_frame(&mut self, id: WinId) -> Option<Rect> {
         let read = self.window_bounds?;
         let mut r = CGRect::default();
@@ -1951,9 +2077,16 @@ impl Backend for MacBackend {
             events.push(WindowEvent::Changed);
         }
         for event in &events {
-            if let WindowEvent::Destroyed(id) = event {
-                // Its AX element is dead; never tile it again.
-                self.windows.remove(id);
+            match event {
+                WindowEvent::Destroyed(id) => {
+                    // Its AX element is dead; never tile it again.
+                    self.windows.remove(id);
+                    self.dirty_titles.remove(id);
+                }
+                WindowEvent::TitleChanged(id) => {
+                    self.dirty_titles.insert(*id);
+                }
+                _ => {}
             }
         }
         events

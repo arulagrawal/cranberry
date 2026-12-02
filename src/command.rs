@@ -1,6 +1,6 @@
 //! Commands accepted over the socket (`cberry <command>`).
 
-use crate::config::check_app_pattern;
+use crate::config::{WindowMatcher, check_app_pattern, quote_token};
 use crate::geometry::Direction;
 
 /// How far `cberry zoom` grows a window.
@@ -64,19 +64,22 @@ pub enum Command {
     Reload,
     /// `config <key>` prints a setting, `config <key> <value...>` changes it.
     Config { key: String, args: Vec<String> },
-    /// Never tile (`float`) or tile again (`tile`) the windows of an app.
-    Rule { float: bool, app: String },
-    /// Send the windows of an app to a Space when they open. `space` is a
+    /// Never tile (`float`) or tile (`tile`) matching windows.
+    Rule { float: bool, matcher: WindowMatcher },
+    /// Send matching windows to a Space when they open. `space` is a
     /// Space number or label, looked up when a window opens.
     SpaceRule {
         space: String,
-        app: String,
+        matcher: WindowMatcher,
         /// Go there with the window.
         follow: bool,
     },
-    /// Float the windows of an app at a grid cell when they open:
+    /// Float matching windows at a grid cell when they open:
     /// `[rows, cols, x, y, w, h]`.
-    GridRule { grid: [u32; 6], app: String },
+    GridRule {
+        grid: [u32; 6],
+        matcher: WindowMatcher,
+    },
     /// Keep an app at hand: a name, its app, and where it floats.
     Scratchpad {
         name: String,
@@ -85,8 +88,8 @@ pub enum Command {
     },
     /// Show the scratchpad here, or put it away.
     ScratchpadToggle(String),
-    /// How round the ring around an app's windows is.
-    BorderRadiusRule { radius: i32, app: String },
+    /// How round the ring around matching windows is.
+    BorderRadiusRule { radius: i32, matcher: WindowMatcher },
     /// Name a Space (numbered from 1, as in Mission Control); `None` lists
     /// the Spaces and their names.
     Label(Option<(usize, String)>),
@@ -102,6 +105,8 @@ pub enum Command {
     Bind(Option<String>),
     /// List managed windows.
     Query,
+    /// List managed windows with full Accessibility details.
+    QueryVerbose,
     /// List managed windows as JSON.
     QueryJson,
     /// List the Spaces of the current display as JSON.
@@ -131,21 +136,24 @@ commands:
   send <space>                             move the focused window to a Space, also next,
                                            prev or recent
   send-display <next|prev|n>               move the focused window to another display
-  query [--json|--spaces]                  list windows, or the Spaces as JSON
+  query [--verbose|--json|--spaces]        list windows, AX details, or Spaces as JSON
   retile | reload | quit
 
 settings (put these in ~/.config/cranberry/cberryrc):
   config <key> [value]       e.g. config animation off, config gap 10
                              keys: gap, padding, animation (on|off),
                              split_ratio, resize_step, rule_carry, poll_interval
-  rule <float|tile> <app>    e.g. rule float System Settings
-  rule space <space> <app>   e.g. rule space web Safari
-  rule grid <r:c:x:y:w:h> <app>
-                             open an app's windows floating at a grid cell,
+  rule <float|tile> <match>  e.g. rule float System Settings
+                             or rule float --app Zen --title '/Little/' --subrole AXDialog
+  rule space <space> <match> [--follow]
+                             e.g. rule space web Safari
+  rule grid <r:c:x:y:w:h> <match>
+                             open matching windows floating at a grid cell,
                              e.g. rule grid 4:4:3:0:1:1 Calculator (top right)
-  rule border_radius <radius> <app>
-                             how round the border around an app's windows is,
+  rule border_radius <radius> <match>
+                             how round the border around matching windows is,
                              e.g. rule border_radius 0 kitty
+  <match> is an app name or flags: --app, --title, --role, --subrole, --parent, --bundle-id
   label [<n> <name>]         name Space n, e.g. label 2 web; alone, list Spaces
   bind ['<hotkey>']          a keyboard shortcut, e.g. bind 'alt - h : cberry focus left';
                              alone, list them
@@ -213,6 +221,7 @@ impl Command {
             }
             Some("query") => match words.get(1).copied() {
                 None => Command::Query,
+                Some("--verbose" | "-v") => Command::QueryVerbose,
                 Some("--json") => Command::QueryJson,
                 Some("--spaces") => Command::QuerySpaces,
                 Some(other) => return Err(format!("query: unknown option '{other}'")),
@@ -302,7 +311,7 @@ impl Command {
                 }
                 let app = words[2..end].join(" ");
                 check_app_pattern(&app)?;
-                if app.starts_with('/') {
+                if crate::config::regex_spec(&app).is_some() {
                     return Err("scratchpad: the app must be a name, not a pattern".into());
                 }
                 return Ok(Command::Scratchpad {
@@ -311,66 +320,7 @@ impl Command {
                     grid,
                 });
             }
-            Some("rule") if words.get(1) == Some(&"grid") => {
-                let spec = words.get(2).ok_or("rule grid: missing rows:cols:x:y:w:h")?;
-                let grid = parse_grid(spec)?;
-                if words.len() < 4 {
-                    return Err("rule grid: missing app name".into());
-                }
-                let app = words[3..].join(" ");
-                check_app_pattern(&app)?;
-                return Ok(Command::GridRule { grid, app });
-            }
-            Some("rule") if words.get(1) == Some(&"border_radius") => {
-                const USE: &str = "usage: rule border_radius <radius> <app>";
-                let radius = words.get(2).ok_or(USE)?;
-                let radius = radius
-                    .parse()
-                    .ok()
-                    .filter(|r| (0..=40).contains(r))
-                    .ok_or("rule border_radius: must be between 0 and 40")?;
-                if words.len() < 4 {
-                    return Err(USE.into());
-                }
-                let app = words[3..].join(" ");
-                check_app_pattern(&app)?;
-                return Ok(Command::BorderRadiusRule { radius, app });
-            }
-            Some("rule") if words.get(1) == Some(&"space") => {
-                let space = words
-                    .get(2)
-                    .ok_or("rule space: missing Space number or label")?;
-                let follow = words.last() == Some(&"--follow");
-                let end = words.len() - usize::from(follow);
-                if end < 4 {
-                    return Err("rule space: missing app name".into());
-                }
-                let app = words[3..end].join(" ");
-                check_app_pattern(&app)?;
-                return Ok(Command::SpaceRule {
-                    space: (*space).to_string(),
-                    app,
-                    follow,
-                });
-            }
-            Some("rule") => {
-                let float =
-                    match words.get(1).copied() {
-                        Some("float") => true,
-                        Some("tile") => false,
-                        _ => return Err(
-                            "rule: expected 'float', 'tile', 'space', 'grid' or 'border_radius'"
-                                .into(),
-                        ),
-                    };
-                if words.len() < 3 {
-                    return Err("rule: missing app name".into());
-                }
-                // App names may contain spaces ("System Settings").
-                let app = words[2..].join(" ");
-                check_app_pattern(&app)?;
-                return Ok(Command::Rule { float, app });
-            }
+            Some("rule") => return parse_rule(line),
             Some(other) => return Err(format!("unknown command '{other}'")),
         };
         let max_words = match cmd {
@@ -381,6 +331,7 @@ impl Command {
             | Command::Zoom(_)
             | Command::Grid(_)
             | Command::ToggleFloatAt(_)
+            | Command::QueryVerbose
             | Command::QueryJson
             | Command::QuerySpaces
             | Command::Send(_)
@@ -394,6 +345,255 @@ impl Command {
         }
         Ok(cmd)
     }
+}
+
+/// Joins CLI arguments into a wire command line. For `rule` commands, quotes
+/// arguments that would otherwise lose empty values, spaces, or leading `-`
+/// when sent over the line-based socket.
+pub fn format_cli_line(args: &[String]) -> String {
+    if args.first().map(String::as_str) != Some("rule") {
+        return args.join(" ");
+    }
+    let prefix = match args.get(1).map(String::as_str) {
+        Some("space" | "grid" | "border_radius") => 3,
+        _ => 2,
+    };
+    let mut parts = Vec::with_capacity(args.len());
+    let mut expect_value = false;
+    for (i, arg) in args.iter().enumerate() {
+        if i < prefix {
+            parts.push(arg.clone());
+            continue;
+        }
+        if expect_value {
+            parts.push(quote_token(arg));
+            expect_value = false;
+        } else if is_matcher_value_flag(arg) {
+            parts.push(arg.clone());
+            expect_value = true;
+        } else if arg == "--follow" || arg.starts_with("--") {
+            parts.push(arg.clone());
+        } else if arg.is_empty()
+            || arg
+                .chars()
+                .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
+        {
+            parts.push(quote_token(arg));
+        } else {
+            parts.push(arg.clone());
+        }
+    }
+    parts.join(" ")
+}
+
+fn is_matcher_value_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--app" | "--title" | "--role" | "--subrole" | "--parent" | "--bundle-id"
+    )
+}
+
+fn parse_rule(line: &str) -> Result<Command, String> {
+    let tokens = split_tokens(line)?;
+    let kind = tokens.get(1).map(|(s, _)| s.as_str());
+    match kind {
+        Some("grid") => {
+            let spec = tokens
+                .get(2)
+                .map(|(s, _)| s.as_str())
+                .ok_or("rule grid: missing rows:cols:x:y:w:h")?;
+            let grid = parse_grid(spec)?;
+            let (matcher, _) = parse_matcher(&tokens[3..], false)?;
+            Ok(Command::GridRule { grid, matcher })
+        }
+        Some("border_radius") => {
+            const USE: &str = "usage: rule border_radius <radius> <match>";
+            let radius = tokens.get(2).map(|(s, _)| s.as_str()).ok_or(USE)?;
+            let radius = radius
+                .parse()
+                .ok()
+                .filter(|r| (0..=40).contains(r))
+                .ok_or("rule border_radius: must be between 0 and 40")?;
+            if tokens.len() < 4 {
+                return Err(USE.into());
+            }
+            let (matcher, _) = parse_matcher(&tokens[3..], false)?;
+            Ok(Command::BorderRadiusRule { radius, matcher })
+        }
+        Some("space") => {
+            let space = tokens
+                .get(2)
+                .map(|(s, _)| s.as_str())
+                .ok_or("rule space: missing Space number or label")?;
+            let (matcher, follow) = parse_matcher(&tokens[3..], true)?;
+            Ok(Command::SpaceRule {
+                space: space.to_string(),
+                matcher,
+                follow,
+            })
+        }
+        Some("float") => {
+            let (matcher, _) = parse_matcher(&tokens[2..], false)?;
+            Ok(Command::Rule {
+                float: true,
+                matcher,
+            })
+        }
+        Some("tile") => {
+            let (matcher, _) = parse_matcher(&tokens[2..], false)?;
+            Ok(Command::Rule {
+                float: false,
+                matcher,
+            })
+        }
+        _ => Err("rule: expected 'float', 'tile', 'space', 'grid' or 'border_radius'".into()),
+    }
+}
+
+/// Tokenizes a command line into `(value, was_quoted)` pairs. Supports single
+/// quotes `'...'` and double quotes `"..."` (with `\"` and `\\` escapes) when
+/// a quote opens a token; mid-token quotes (e.g. `Bob's`) are kept literal.
+fn split_tokens(input: &str) -> Result<Vec<(String, bool)>, String> {
+    let mut out = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        match c {
+            '"' => {
+                chars.next();
+                let mut buf = String::new();
+                let mut closed = false;
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => match chars.peek().copied() {
+                            Some('"') => {
+                                chars.next();
+                                buf.push('"');
+                            }
+                            Some('\\') => {
+                                chars.next();
+                                buf.push('\\');
+                            }
+                            _ => buf.push('\\'),
+                        },
+                        other => buf.push(other),
+                    }
+                }
+                if !closed {
+                    return Err("rule: unterminated double quote".into());
+                }
+                out.push((buf, true));
+            }
+            '\'' => {
+                chars.next();
+                let mut buf = String::new();
+                let mut closed = false;
+                for ch in chars.by_ref() {
+                    if ch == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    buf.push(ch);
+                }
+                if !closed {
+                    return Err("rule: unterminated single quote".into());
+                }
+                out.push((buf, true));
+            }
+            _ => {
+                let mut buf = String::new();
+                while let Some(&ch) = chars.peek() {
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    chars.next();
+                    buf.push(ch);
+                }
+                out.push((buf, false));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_matcher(
+    tokens: &[(String, bool)],
+    allow_follow: bool,
+) -> Result<(WindowMatcher, bool), String> {
+    let mut matcher = WindowMatcher::default();
+    let mut positional: Vec<&str> = Vec::new();
+    let mut seen_flag = false;
+    let mut follow = false;
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let (tok, quoted) = &tokens[i];
+        if !quoted && tok == "--follow" && allow_follow {
+            follow = true;
+            i += 1;
+            continue;
+        }
+        if !quoted && tok.starts_with("--") {
+            seen_flag = true;
+            let flag = tok.as_str();
+            let slot = match flag {
+                "--app" => &mut matcher.app,
+                "--title" => &mut matcher.title,
+                "--role" => &mut matcher.role,
+                "--subrole" => &mut matcher.subrole,
+                "--parent" => &mut matcher.parent,
+                "--bundle-id" => &mut matcher.bundle_id,
+                _ => return Err(format!("rule: unknown option '{flag}'")),
+            };
+            if slot.is_some() {
+                return Err(format!("rule: duplicate option '{flag}'"));
+            }
+            i += 1;
+            let Some((first, first_quoted)) = tokens.get(i) else {
+                return Err(format!("rule: missing value for '{flag}'"));
+            };
+            if !first_quoted && first.starts_with("--") {
+                return Err(format!("rule: missing value for '{flag}'"));
+            }
+            if *first_quoted {
+                *slot = Some(first.clone());
+                i += 1;
+            } else {
+                let mut parts = vec![first.as_str()];
+                i += 1;
+                while let Some((next, next_quoted)) = tokens.get(i) {
+                    if *next_quoted || next.starts_with("--") {
+                        break;
+                    }
+                    parts.push(next.as_str());
+                    i += 1;
+                }
+                *slot = Some(parts.join(" "));
+            }
+            continue;
+        }
+        if seen_flag {
+            return Err(format!("rule: unexpected argument '{tok}'"));
+        }
+        positional.push(tok.as_str());
+        i += 1;
+    }
+
+    if !positional.is_empty() {
+        if matcher.app.is_some() {
+            return Err("rule: specify the app either positionally or with --app, not both".into());
+        }
+        matcher.app = Some(positional.join(" "));
+    }
+    matcher.check()?;
+    Ok((matcher, follow))
 }
 
 /// Parses `rows:cols:x:y:w:h`, checking that the cell lies inside the grid.
@@ -438,7 +638,7 @@ mod tests {
             Command::parse("rule space web Google Chrome"),
             Ok(Command::SpaceRule {
                 space: "web".into(),
-                app: "Google Chrome".into(),
+                matcher: WindowMatcher::app("Google Chrome"),
                 follow: false,
             })
         );
@@ -446,7 +646,7 @@ mod tests {
             Command::parse("rule space web Safari --follow"),
             Ok(Command::SpaceRule {
                 space: "web".into(),
-                app: "Safari".into(),
+                matcher: WindowMatcher::app("Safari"),
                 follow: true,
             })
         );
@@ -502,7 +702,7 @@ mod tests {
             Command::parse("rule grid 4:4:3:0:1:1 System Settings"),
             Ok(Command::GridRule {
                 grid: [4, 4, 3, 0, 1, 1],
-                app: "System Settings".into(),
+                matcher: WindowMatcher::app("System Settings"),
             })
         );
         assert!(Command::parse("rule grid 4:4:3:0:1:1").is_err());
@@ -607,7 +807,7 @@ mod tests {
             Command::parse("rule float System Settings"),
             Ok(Command::Rule {
                 float: true,
-                app: "System Settings".into()
+                matcher: WindowMatcher::app("System Settings"),
             })
         );
     }
@@ -618,7 +818,7 @@ mod tests {
             Command::parse("rule float /Cisco Webex/"),
             Ok(Command::Rule {
                 float: true,
-                app: "/Cisco Webex/".into()
+                matcher: WindowMatcher::app("/Cisco Webex/"),
             })
         );
         assert!(Command::parse("rule float /(/").is_err());
@@ -643,11 +843,14 @@ mod tests {
     }
 
     #[test]
-    fn query_can_ask_for_json() {
+    fn query_can_ask_for_json_or_verbose() {
         assert_eq!(Command::parse("query"), Ok(Command::Query));
+        assert_eq!(Command::parse("query --verbose"), Ok(Command::QueryVerbose));
+        assert_eq!(Command::parse("query -v"), Ok(Command::QueryVerbose));
         assert_eq!(Command::parse("query --json"), Ok(Command::QueryJson));
         assert_eq!(Command::parse("query --spaces"), Ok(Command::QuerySpaces));
         assert!(Command::parse("query --xml").is_err());
+        assert!(Command::parse("query --verbose extra").is_err());
     }
 
     #[test]
@@ -656,13 +859,137 @@ mod tests {
             Command::parse("rule border_radius 0 Google Chrome"),
             Ok(Command::BorderRadiusRule {
                 radius: 0,
-                app: "Google Chrome".into(),
+                matcher: WindowMatcher::app("Google Chrome"),
             })
         );
         assert!(Command::parse("rule border_radius").is_err());
         assert!(Command::parse("rule border_radius 0").is_err());
         assert!(Command::parse("rule border_radius 99 kitty").is_err());
         assert!(Command::parse("rule border_radius round kitty").is_err());
+    }
+
+    #[test]
+    fn precise_rule_flags_and_quoting() {
+        assert_eq!(
+            Command::parse("rule float --app Zen --title /Little Zen/ --subrole AXDialog"),
+            Ok(Command::Rule {
+                float: true,
+                matcher: WindowMatcher {
+                    app: Some("Zen".into()),
+                    title: Some("/Little Zen/".into()),
+                    subrole: Some("AXDialog".into()),
+                    ..WindowMatcher::default()
+                },
+            })
+        );
+        assert_eq!(
+            Command::parse(
+                r#"rule tile --app "Zen Browser" --title "" --role AXWindow --parent "Zen" --bundle-id app.zen-browser.zen"#
+            ),
+            Ok(Command::Rule {
+                float: false,
+                matcher: WindowMatcher {
+                    app: Some("Zen Browser".into()),
+                    title: Some(String::new()),
+                    role: Some("AXWindow".into()),
+                    parent: Some("Zen".into()),
+                    bundle_id: Some("app.zen-browser.zen".into()),
+                    ..WindowMatcher::default()
+                },
+            })
+        );
+        // Positional app with a literal apostrophe parses without error.
+        assert_eq!(
+            Command::parse("rule float Bob's App"),
+            Ok(Command::Rule {
+                float: true,
+                matcher: WindowMatcher::app("Bob's App"),
+            })
+        );
+        // Positional app combined with flags.
+        assert_eq!(
+            Command::parse("rule float Zen --subrole AXDialog"),
+            Ok(Command::Rule {
+                float: true,
+                matcher: WindowMatcher {
+                    app: Some("Zen".into()),
+                    subrole: Some("AXDialog".into()),
+                    ..WindowMatcher::default()
+                },
+            })
+        );
+        // `--follow` may appear anywhere in `rule space`.
+        assert_eq!(
+            Command::parse("rule space web --follow --app Zen --title '/Little/'"),
+            Ok(Command::SpaceRule {
+                space: "web".into(),
+                matcher: WindowMatcher {
+                    app: Some("Zen".into()),
+                    title: Some("/Little/".into()),
+                    ..WindowMatcher::default()
+                },
+                follow: true,
+            })
+        );
+        assert_eq!(
+            Command::parse("rule grid 6:6:1:1:4:4 --subrole AXDialog"),
+            Ok(Command::GridRule {
+                grid: [6, 6, 1, 1, 4, 4],
+                matcher: WindowMatcher {
+                    subrole: Some("AXDialog".into()),
+                    ..WindowMatcher::default()
+                },
+            })
+        );
+        assert_eq!(
+            Command::parse(
+                "rule border_radius 0 --bundle-id app.zen-browser.zen --subrole AXDialog"
+            ),
+            Ok(Command::BorderRadiusRule {
+                radius: 0,
+                matcher: WindowMatcher {
+                    bundle_id: Some("app.zen-browser.zen".into()),
+                    subrole: Some("AXDialog".into()),
+                    ..WindowMatcher::default()
+                },
+            })
+        );
+        // CLI formatting round-trips empty strings, double spaces, and leading `--`.
+        let args: Vec<String> = [
+            "rule",
+            "float",
+            "--app",
+            "Zen  Browser",
+            "--title",
+            "",
+            "--parent",
+            "--odd",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let line = format_cli_line(&args);
+        assert_eq!(
+            Command::parse(&line),
+            Ok(Command::Rule {
+                float: true,
+                matcher: WindowMatcher {
+                    app: Some("Zen  Browser".into()),
+                    title: Some(String::new()),
+                    parent: Some("--odd".into()),
+                    ..WindowMatcher::default()
+                },
+            })
+        );
+        // Invalid flag forms are rejected.
+        assert!(Command::parse("rule float --unknown Zen").is_err());
+        assert!(Command::parse("rule float --app").is_err());
+        assert!(Command::parse("rule float --title --app Zen").is_err());
+        assert!(Command::parse("rule float --app Zen --app Safari").is_err());
+        assert!(Command::parse("rule float Zen --app Safari").is_err());
+        assert!(Command::parse("rule float --title /(/").is_err());
+        assert!(Command::parse("rule float --title \"unterminated").is_err());
+        assert!(Command::parse("rule float --title \"Little\" extra").is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use cranberry::command::{Command, USAGE};
+use cranberry::command::{Command, USAGE, format_cli_line};
 use cranberry::{doctor, ipc};
 
 fn print_help() {
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
         Some("__check-accessibility") => check_accessibility(),
         Some(cmd @ ("install" | "uninstall" | "start" | "stop" | "restart")) => service(cmd),
         Some(_) => {
-            let line = args.join(" ");
+            let line = format_cli_line(&args);
             if let Err(e) = Command::parse(&line) {
                 eprintln!("cberry: {e}\n\n{USAGE}");
                 return ExitCode::from(2);

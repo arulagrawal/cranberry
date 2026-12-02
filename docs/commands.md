@@ -48,12 +48,14 @@
 
 ### Rules
 
+`<match>` is either an app name (e.g. `"System Settings"`) or one or more attribute flags: `--app`, `--title`, `--role`, `--subrole`, `--parent`, `--bundle-id`. Every value supports exact matching, `/regex/`, and negated `!/regex/` (e.g. `!/Little Zen$/`).
+
 | Command | What it does |
 |---|---|
-| `cberry rule float\|tile "<app>"` | Never tile an app's windows, or tile them again |
-| `cberry rule space <space> "<app>" [--follow]` | Send an app's new windows to a Space; with `--follow`, go there too |
-| `cberry rule grid <rows:cols:x:y:w:h> "<app>"` | Open an app's new windows floating at a grid cell |
-| `cberry rule border_radius <radius> "<app>"` | Set how round the border around an app's windows is |
+| `cberry rule float\|tile <match>` | Never tile matching windows, or tile them (later rules override earlier ones) |
+| `cberry rule space <space\|current> <match> [--follow]` | Send matching new windows to a Space (`current`/`none` overrides an earlier Space rule to keep windows on the current Space); with `--follow`, go there too |
+| `cberry rule grid <rows:cols:x:y:w:h> <match>` | Open matching new windows floating at a grid cell |
+| `cberry rule border_radius <radius> <match>` | Set how round the border around matching windows is |
 
 ### Service
 
@@ -65,7 +67,7 @@
 | `cberry reload` | Reload the config: cberry starts over, so the layout is read again from where the windows are |
 | `cberry config <key> [value]` | Show or change a setting |
 | `cberry bind ['<hotkey>']` | Add a keyboard shortcut; alone, list them |
-| `cberry query [--json\|--spaces]` | List windows with their app names, or the Spaces as JSON |
+| `cberry query [--verbose\|--json\|--spaces]` | List windows (`--verbose` / `-v` shows full Accessibility attributes), or the Spaces as JSON |
 | `cberry doctor` | Check the setup and say what to fix |
 | `cberry version` | Print the version |
 

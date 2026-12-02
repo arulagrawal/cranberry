@@ -2,11 +2,163 @@
 //! shell script (`cberryrc`) that cberry runs at startup, made of `cberry config`
 //! and `cberry rule` commands. The same commands change settings at runtime.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use crate::geometry::Padding;
-use crate::platform::{Modifier, MouseButton};
+use crate::platform::{Modifier, MouseButton, WindowMeta};
+
+/// Criteria a window rule matches against. Every specified field must match
+/// (logical AND); each field uses exact comparison or `/regex/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowMatcher {
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub role: Option<String>,
+    pub subrole: Option<String>,
+    pub parent: Option<String>,
+    pub bundle_id: Option<String>,
+}
+
+impl WindowMatcher {
+    /// A matcher targeting only an application's name.
+    pub fn app(app: impl Into<String>) -> Self {
+        Self {
+            app: Some(app.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.app.is_none()
+            && self.title.is_none()
+            && self.role.is_none()
+            && self.subrole.is_none()
+            && self.parent.is_none()
+            && self.bundle_id.is_none()
+    }
+
+    /// Whether this matcher explicitly filters by Accessibility role or
+    /// subrole, opting in to matching non-standard windows such as `AXDialog`.
+    pub fn targets_non_standard(&self) -> bool {
+        self.role.is_some() || self.subrole.is_some()
+    }
+
+    /// Whether this matcher filters on window `AXTitle`.
+    pub fn has_title(&self) -> bool {
+        self.title.is_some()
+    }
+
+    /// Checks that at least one predicate is set and every `/regex/` is valid.
+    pub fn check(&self) -> Result<(), String> {
+        if self.is_empty() {
+            return Err("rule: missing window matcher".into());
+        }
+        for pat in [
+            &self.app,
+            &self.title,
+            &self.role,
+            &self.subrole,
+            &self.parent,
+            &self.bundle_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            check_app_pattern(pat)?;
+        }
+        Ok(())
+    }
+
+    /// Whether every specified attribute matches `win`.
+    pub fn matches(&self, win: &WindowMeta) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let check =
+            |pat: &Option<String>, val: &str| pat.as_deref().is_none_or(|p| app_matches(p, val));
+        check(&self.app, &win.app)
+            && check(&self.title, &win.title)
+            && check(&self.role, &win.role)
+            && check(&self.subrole, &win.subrole)
+            && check(&self.parent, &win.parent)
+            && check(&self.bundle_id, &win.bundle_id)
+    }
+
+    /// Whether two matchers specify the exact same predicates (so a newer rule
+    /// replaces the older one).
+    pub fn same_as(&self, other: &Self) -> bool {
+        let eq = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(a), Some(b)) => same_rule(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        eq(&self.app, &other.app)
+            && eq(&self.title, &other.title)
+            && eq(&self.role, &other.role)
+            && eq(&self.subrole, &other.subrole)
+            && eq(&self.parent, &other.parent)
+            && eq(&self.bundle_id, &other.bundle_id)
+    }
+}
+
+/// Quotes a value if it is empty or contains whitespace, quotes, backslashes,
+/// or a leading `-` so it round-trips cleanly through the command parser.
+pub fn quote_token(value: &str) -> String {
+    let needs_quotes = value.is_empty()
+        || value.starts_with('-')
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
+    if !needs_quotes {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+impl fmt::Display for WindowMatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(app) = &self.app
+            && self.title.is_none()
+            && self.role.is_none()
+            && self.subrole.is_none()
+            && self.parent.is_none()
+            && self.bundle_id.is_none()
+        {
+            return f.write_str(app);
+        }
+        let mut first = true;
+        for (flag, val) in [
+            ("--app", &self.app),
+            ("--title", &self.title),
+            ("--role", &self.role),
+            ("--subrole", &self.subrole),
+            ("--parent", &self.parent),
+            ("--bundle-id", &self.bundle_id),
+        ] {
+            if let Some(v) = val {
+                if !first {
+                    f.write_str(" ")?;
+                }
+                first = false;
+                write!(f, "{flag} {}", quote_token(v))?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// How long a window takes to slide into place with `animation on`, in
 /// seconds: as long as macOS's own (Core Animation's default).
@@ -28,8 +180,9 @@ pub struct Config {
     /// Kept so older configs still load: cberry no longer polls, it waits
     /// for window, app, Space and display events instead.
     pub poll_interval_ms: u64,
-    /// Apps (by name, e.g. "System Settings") whose windows are never tiled.
-    pub float_apps: Vec<String>,
+    /// Ordered float/tile rules: `(matcher, float)`. Later matching rules
+    /// override earlier ones.
+    pub float_rules: Vec<(WindowMatcher, bool)>,
     /// A Space rule may carry a new window there by its title bar, taking
     /// the pointer and the user along, when nothing else moves it.
     pub rule_carry: bool,
@@ -45,8 +198,8 @@ pub struct Config {
     pub border_width: i32,
     /// The roundness of windows' corners, for the ring to follow, in points.
     pub border_radius: i32,
-    /// Apps whose windows have corners of their own: (app, radius).
-    pub border_radius_rules: Vec<(String, i32)>,
+    /// Windows that have corners of their own: `(matcher, radius)`.
+    pub border_radius_rules: Vec<(WindowMatcher, i32)>,
     /// Held with a click anywhere on a window, moves or resizes it.
     pub mouse_modifier: Option<Modifier>,
     /// Held as well while moving a tiled window with the modifier, dropping
@@ -65,12 +218,11 @@ pub struct Config {
     pub log_level: Option<log::LevelFilter>,
     /// Space names, by Space number (from 1, as in Mission Control).
     pub labels: BTreeMap<usize, String>,
-    /// Apps whose new windows go to a Space: (app, Space number or label).
-    /// App, Space, and whether to go there with its window.
-    pub space_rules: Vec<(String, String, bool)>,
-    /// Apps whose new windows float at a grid cell:
-    /// (app, [rows, cols, x, y, w, h]).
-    pub grid_rules: Vec<(String, [u32; 6])>,
+    /// New windows sent to a Space: `(matcher, Space number or label, follow)`.
+    pub space_rules: Vec<(WindowMatcher, String, bool)>,
+    /// New windows floated at a grid cell:
+    /// `(matcher, [rows, cols, x, y, w, h])`.
+    pub grid_rules: Vec<(WindowMatcher, [u32; 6])>,
     /// Scratchpads: name, app, and where it floats.
     pub scratchpads: Vec<(String, String, [u32; 6])>,
     /// Spaces (numbers or labels) whose windows are not tiled.
@@ -112,11 +264,11 @@ impl Default for Config {
             split_ratio: 0.5,
             resize_step: 0.05,
             poll_interval_ms: 150,
-            float_apps: vec![
-                "System Settings".into(),
-                "System Preferences".into(),
-                "Calculator".into(),
-                "Archive Utility".into(),
+            float_rules: vec![
+                (WindowMatcher::app("System Settings"), true),
+                (WindowMatcher::app("System Preferences"), true),
+                (WindowMatcher::app("Calculator"), true),
+                (WindowMatcher::app("Archive Utility"), true),
             ],
             rule_carry: true,
             drag_swap: true,
@@ -177,20 +329,44 @@ pub const KEYS: &[&str] = &[
     "log_level",
 ];
 
-/// Whether a rule's app pattern matches a window's app name.
+/// Whether a rule's pattern matches a window attribute value.
 ///
 /// A pattern between slashes, such as `/Webex/`, is a regular expression
-/// searched for anywhere in the name (anchor it with `^` and `$`, ignore case
-/// with `(?i)`). Any other pattern must equal the name. Names are compared
-/// without invisible formatting characters and surrounding whitespace: some
-/// apps put such characters in their names (WhatsApp reports itself as
+/// searched for anywhere in the value (anchor it with `^` and `$`, ignore case
+/// with `(?i)`). Prefixing a regex with `!` (`!/Little Zen$/`) negates it.
+/// Any other pattern — including plain names starting with `!` such as
+/// `!Tool` — must equal the value exactly. Values are compared without
+/// invisible formatting characters and surrounding whitespace: some apps put
+/// such characters in their names (WhatsApp reports itself as
 /// "\u{200e}WhatsApp"), and the name typed in `cberryrc` cannot contain them.
 pub fn app_matches(rule: &str, app: &str) -> bool {
-    let app = clean_app_name(app);
-    match app_regex(rule) {
-        Some(Ok(re)) => re.is_match(&app),
-        Some(Err(_)) => false,
-        None => clean_app_name(rule) == app,
+    let rule = clean_str(rule);
+    let app = clean_str(app);
+    if let Some((negated, regex_rule)) = regex_spec(&rule) {
+        let matched = match app_regex(regex_rule) {
+            Some(Ok(re)) => re.is_match(&app),
+            Some(Err(_)) => return false,
+            None => false,
+        };
+        if negated { !matched } else { matched }
+    } else {
+        rule == app
+    }
+}
+
+/// Whether `rule` is a `/regex/` or negated `!/regex/` pattern: returns
+/// `(negated, "/.../")`. Plain literals (even starting with `!`) return `None`.
+pub fn regex_spec(rule: &str) -> Option<(bool, &str)> {
+    if let Some(rest) = rule.strip_prefix('!') {
+        if rest.starts_with('/') && rest.ends_with('/') && rest.len() >= 2 {
+            return Some((true, rest));
+        }
+        return None;
+    }
+    if rule.starts_with('/') && rule.ends_with('/') && rule.len() >= 2 {
+        Some((false, rule))
+    } else {
+        None
     }
 }
 
@@ -198,16 +374,19 @@ pub fn app_matches(rule: &str, app: &str) -> bool {
 /// older. Patterns are compared as written: `WhatsApp` does not replace
 /// `/Whats/` even though the regex would match it.
 pub fn same_rule(a: &str, b: &str) -> bool {
-    clean_app_name(a) == clean_app_name(b)
+    clean_str(a) == clean_str(b)
 }
 
-/// Checks a rule's app pattern before it is stored: a `/regex/` must be a
-/// valid, non-empty regular expression.
+/// Checks a rule's pattern before it is stored: a `/regex/` or `!/regex/` must
+/// be a valid, non-empty regular expression.
 pub fn check_app_pattern(rule: &str) -> Result<(), String> {
-    match app_regex(rule) {
-        Some(Err(e)) => Err(e),
-        _ => Ok(()),
+    let rule = clean_str(rule);
+    if let Some((_, regex_rule)) = regex_spec(&rule)
+        && let Some(Err(e)) = app_regex(regex_rule)
+    {
+        return Err(e);
     }
+    Ok(())
 }
 
 /// The regular expression of a `/pattern/` rule, compiled once and cached;
@@ -219,28 +398,37 @@ fn app_regex(rule: &str) -> Option<Result<regex::Regex, String>> {
         static CACHE: RefCell<HashMap<String, Result<regex::Regex, String>>> =
             RefCell::new(HashMap::new());
     }
-    let rule = clean_app_name(rule);
+    let rule = clean_str(rule);
     let source = rule.strip_prefix('/')?.strip_suffix('/')?;
     Some(CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .entry(rule.clone())
-            .or_insert_with(|| {
-                if source.is_empty() {
-                    return Err(format!("empty regular expression {rule}"));
-                }
-                regex::Regex::new(source).map_err(|e| format!("bad regular expression {rule}: {e}"))
-            })
-            .clone()
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.get(rule.as_ref()) {
+            return cached.clone();
+        }
+        let compiled = if source.is_empty() {
+            Err(format!("empty regular expression {rule}"))
+        } else {
+            regex::Regex::new(source).map_err(|e| format!("bad regular expression {rule}: {e}"))
+        };
+        cache.insert(rule.as_ref().to_owned(), compiled.clone());
+        compiled
     }))
+}
+
+fn clean_str(name: &str) -> Cow<'_, str> {
+    let trimmed = name.trim();
+    if !trimmed.chars().any(is_invisible) {
+        return Cow::Borrowed(trimmed);
+    }
+    let visible: String = trimmed.chars().filter(|&c| !is_invisible(c)).collect();
+    Cow::Owned(visible.trim().to_string())
 }
 
 /// An app name without invisible formatting characters (direction marks,
 /// zero-width spaces and joiners, byte order marks, soft hyphens) and
 /// without surrounding whitespace.
 pub fn clean_app_name(name: &str) -> String {
-    let visible: String = name.chars().filter(|&c| !is_invisible(c)).collect();
-    visible.trim().to_string()
+    clean_str(name).into_owned()
 }
 
 fn is_invisible(c: char) -> bool {
@@ -505,11 +693,32 @@ impl Config {
         self.labels.insert(n, name.to_string());
     }
 
-    /// `cberry rule space <space> <app>`.
-    pub fn set_space_rule(&mut self, app: &str, space: &str, follow: bool) {
-        self.space_rules.retain(|(a, _, _)| !same_rule(a, app));
+    /// `cberry rule space <space> <matcher>`.
+    pub fn set_space_rule(&mut self, matcher: WindowMatcher, space: &str, follow: bool) {
+        self.space_rules.retain(|(m, _, _)| !m.same_as(&matcher));
+        self.space_rules.push((matcher, space.to_string(), follow));
+    }
+
+    /// The last Space rule matching `win`, if any.
+    pub fn space_rule_for(&self, win: &WindowMeta) -> Option<(&WindowMatcher, &str, bool)> {
         self.space_rules
-            .push((app.to_string(), space.to_string(), follow));
+            .iter()
+            .rev()
+            .find(|(m, _, _)| m.matches(win))
+            .map(|(m, space, follow)| (m, space.as_str(), *follow))
+    }
+
+    /// Whether any rule in the config filters on `AXTitle`.
+    pub fn has_title_rules(&self) -> bool {
+        self.float_rules.iter().any(|(m, _)| m.has_title())
+            || self.space_rules.iter().any(|(m, _, _)| m.has_title())
+            || self.grid_rules.iter().any(|(m, _)| m.has_title())
+            || self.border_radius_rules.iter().any(|(m, _)| m.has_title())
+    }
+
+    /// Whether any border-radius rule filters on `AXTitle`.
+    pub fn has_title_border_rules(&self) -> bool {
+        self.border_radius_rules.iter().any(|(m, _)| m.has_title())
     }
 
     /// `cberry scratchpad <name> <app> [rows:cols:x:y:w:h]`.
@@ -519,10 +728,19 @@ impl Config {
             .push((name.to_string(), app.to_string(), grid));
     }
 
-    /// `cberry rule grid <rows:cols:x:y:w:h> <app>`.
-    pub fn set_grid_rule(&mut self, app: &str, grid: [u32; 6]) {
-        self.grid_rules.retain(|(a, _)| !same_rule(a, app));
-        self.grid_rules.push((app.to_string(), grid));
+    /// `cberry rule grid <rows:cols:x:y:w:h> <matcher>`.
+    pub fn set_grid_rule(&mut self, matcher: WindowMatcher, grid: [u32; 6]) {
+        self.grid_rules.retain(|(m, _)| !m.same_as(&matcher));
+        self.grid_rules.push((matcher, grid));
+    }
+
+    /// The last grid rule matching `win`, if any.
+    pub fn grid_rule_for(&self, win: &WindowMeta) -> Option<(&WindowMatcher, [u32; 6])> {
+        self.grid_rules
+            .iter()
+            .rev()
+            .find(|(m, _)| m.matches(win))
+            .map(|(m, grid)| (m, *grid))
     }
 
     /// `cberry layout <space> float|bsp`.
@@ -550,27 +768,43 @@ impl Config {
         })
     }
 
-    /// `cberry rule border_radius <radius> <app>`.
-    pub fn set_border_radius_rule(&mut self, app: &str, radius: i32) {
-        self.border_radius_rules.retain(|(a, _)| !same_rule(a, app));
-        self.border_radius_rules.push((app.to_string(), radius));
+    /// `cberry rule border_radius <radius> <matcher>`.
+    pub fn set_border_radius_rule(&mut self, matcher: WindowMatcher, radius: i32) {
+        self.border_radius_rules
+            .retain(|(m, _)| !m.same_as(&matcher));
+        self.border_radius_rules.push((matcher, radius));
     }
 
-    /// The roundness of the ring around a window of `app`.
-    pub fn border_radius_for(&self, app: &str) -> i32 {
+    /// The roundness of the ring around `win`.
+    pub fn border_radius_for(&self, win: &WindowMeta) -> i32 {
         self.border_radius_rules
             .iter()
             .rev()
-            .find(|(a, _)| app_matches(a, app))
+            .find(|(m, _)| m.matches(win))
             .map_or(self.border_radius, |(_, radius)| *radius)
+    }
+
+    /// `cberry rule float <matcher>` / `cberry rule tile <matcher>`.
+    ///
+    /// Replaces any rule with the exact same matcher and appends `(matcher, float)`
+    /// at the end so later matching rules strictly override earlier ones.
+    pub fn set_float_rule(&mut self, matcher: WindowMatcher, float: bool) {
+        self.float_rules.retain(|(m, _)| !m.same_as(&matcher));
+        self.float_rules.push((matcher, float));
+    }
+
+    /// The last float/tile rule matching `win`, if any.
+    pub fn float_rule_for(&self, win: &WindowMeta) -> Option<(&WindowMatcher, bool)> {
+        self.float_rules
+            .iter()
+            .rev()
+            .find(|(m, _)| m.matches(win))
+            .map(|(m, float)| (m, *float))
     }
 
     /// `cberry rule float <app>` / `cberry rule tile <app>`.
     pub fn set_float_app(&mut self, app: &str, float: bool) {
-        self.float_apps.retain(|a| !same_rule(a, app));
-        if float {
-            self.float_apps.push(app.to_string());
-        }
+        self.set_float_rule(WindowMatcher::app(app), float);
     }
 
     /// Where to look for the config script, in priority order.
@@ -704,9 +938,12 @@ mod tests {
         c.set_float_space("web", true);
         c.set_float_space("3", false); // the same Space, by number
         assert!(c.float_spaces.is_empty());
-        c.set_space_rule("Safari", "web", false);
-        c.set_space_rule("Safari", "2", true);
-        assert_eq!(c.space_rules, vec![("Safari".into(), "2".into(), true)]);
+        c.set_space_rule(WindowMatcher::app("Safari"), "web", false);
+        c.set_space_rule(WindowMatcher::app("Safari"), "2", true);
+        assert_eq!(
+            c.space_rules,
+            vec![(WindowMatcher::app("Safari"), "2".into(), true)]
+        );
     }
 
     #[test]
@@ -719,7 +956,7 @@ mod tests {
         let mut c = Config::default();
         c.set_float_app("WhatsApp", true);
         c.set_float_app("\u{200e}WhatsApp", true);
-        assert_eq!(c.float_apps.len(), Config::default().float_apps.len() + 1);
+        assert_eq!(c.float_rules.len(), Config::default().float_rules.len() + 1);
     }
 
     #[test]
@@ -742,11 +979,23 @@ mod tests {
     #[test]
     fn bad_regex_rules_are_rejected_and_never_match() {
         assert!(check_app_pattern("/Webex/").is_ok());
+        assert!(check_app_pattern("!/Little Zen$/").is_ok());
+        assert!(check_app_pattern("!Tool").is_ok());
         assert!(check_app_pattern("WhatsApp").is_ok());
         assert!(check_app_pattern("(").is_ok());
         assert!(check_app_pattern("/(/").is_err());
+        assert!(check_app_pattern("!/(/").is_err());
         assert!(check_app_pattern("//").is_err());
+        assert!(check_app_pattern("!//").is_err());
         assert!(!app_matches("/(/", "("));
+        assert!(!app_matches("!/(/", "("));
+        assert!(app_matches("!/Little Zen$/", "Docs — Zen"));
+        assert!(!app_matches("!/Little Zen$/", "Docs — Little Zen"));
+        assert!(app_matches("!/^AXDialog$/", "AXStandardWindow"));
+        assert!(!app_matches("!/^AXDialog$/", "AXDialog"));
+        // Literal names starting with `!` remain exact matches (not negations).
+        assert!(app_matches("!Tool", "!Tool"));
+        assert!(!app_matches("!Tool", "Terminal"));
     }
 
     #[test]
@@ -754,14 +1003,29 @@ mod tests {
         let mut c = Config::default();
         c.set_float_app("/Whats/", true);
         c.set_float_app("WhatsApp", true);
-        assert!(c.float_apps.contains(&"/Whats/".to_string()));
-        assert!(c.float_apps.contains(&"WhatsApp".to_string()));
+        assert!(
+            c.float_rules
+                .contains(&(WindowMatcher::app("/Whats/"), true))
+        );
+        assert!(
+            c.float_rules
+                .contains(&(WindowMatcher::app("WhatsApp"), true))
+        );
         c.set_float_app("/Whats/", false);
-        assert!(!c.float_apps.contains(&"/Whats/".to_string()));
-        assert!(c.float_apps.contains(&"WhatsApp".to_string()));
-        c.set_space_rule("/Webex/", "2", false);
-        c.set_space_rule("/Webex/", "3", false);
-        assert_eq!(c.space_rules, vec![("/Webex/".into(), "3".into(), false)]);
+        assert!(
+            !c.float_rules
+                .contains(&(WindowMatcher::app("/Whats/"), true))
+        );
+        assert!(
+            c.float_rules
+                .contains(&(WindowMatcher::app("WhatsApp"), true))
+        );
+        c.set_space_rule(WindowMatcher::app("/Webex/"), "2", false);
+        c.set_space_rule(WindowMatcher::app("/Webex/"), "3", false);
+        assert_eq!(
+            c.space_rules,
+            vec![(WindowMatcher::app("/Webex/"), "3".into(), false)]
+        );
     }
 
     #[test]
@@ -769,9 +1033,159 @@ mod tests {
         let mut c = Config::default();
         c.set_float_app("Finder", true);
         c.set_float_app("Finder", true);
-        assert_eq!(c.float_apps.iter().filter(|a| *a == "Finder").count(), 1);
+        assert_eq!(
+            c.float_rules
+                .iter()
+                .filter(|(m, f)| *f && *m == WindowMatcher::app("Finder"))
+                .count(),
+            1
+        );
         c.set_float_app("Calculator", false);
-        assert!(!c.float_apps.contains(&"Calculator".to_string()));
+        assert!(
+            !c.float_rules
+                .contains(&(WindowMatcher::app("Calculator"), true))
+        );
+    }
+
+    #[test]
+    fn window_matcher_checks_all_specified_attributes() {
+        let zen_main = WindowMeta {
+            app: "Zen".into(),
+            title: "GitHub — Zen Browser".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        };
+        let little_zen = WindowMeta {
+            title: "Little Zen".into(),
+            subrole: "AXDialog".into(),
+            tileable: false,
+            movable: false,
+            ..zen_main.clone()
+        };
+
+        let by_title = WindowMatcher {
+            app: Some("Zen".into()),
+            title: Some("/Little/".into()),
+            ..WindowMatcher::default()
+        };
+        assert!(!by_title.matches(&zen_main));
+        assert!(by_title.matches(&little_zen));
+        assert!(!by_title.targets_non_standard());
+
+        let by_subrole = WindowMatcher {
+            bundle_id: Some("app.zen-browser.zen".into()),
+            subrole: Some("AXDialog".into()),
+            ..WindowMatcher::default()
+        };
+        assert!(!by_subrole.matches(&zen_main));
+        assert!(by_subrole.matches(&little_zen));
+        assert!(by_subrole.targets_non_standard());
+
+        let empty_title = WindowMatcher {
+            app: Some("Zen".into()),
+            title: Some(String::new()),
+            ..WindowMatcher::default()
+        };
+        assert!(empty_title.check().is_ok());
+        let untitled = WindowMeta {
+            title: String::new(),
+            ..zen_main.clone()
+        };
+        assert!(empty_title.matches(&untitled));
+        assert!(!empty_title.matches(&zen_main));
+
+        // Display keeps app-only rules bare and formats multi-attribute matchers as flags.
+        assert_eq!(WindowMatcher::app("/Webex/").to_string(), "/Webex/");
+        assert_eq!(
+            WindowMatcher {
+                app: Some("Zen".into()),
+                title: Some("Little Zen".into()),
+                subrole: Some("AXDialog".into()),
+                ..WindowMatcher::default()
+            }
+            .to_string(),
+            "--app Zen --title \"Little Zen\" --subrole AXDialog"
+        );
+        assert_eq!(empty_title.to_string(), "--app Zen --title \"\"");
+    }
+
+    #[test]
+    fn later_rules_override_earlier_broader_rules() {
+        let mut c = Config::default();
+        let zen_main = WindowMeta {
+            app: "Zen".into(),
+            title: "Docs — Zen Browser".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            parent: "Zen".into(),
+            bundle_id: "app.zen-browser.zen".into(),
+            tileable: true,
+            movable: true,
+            can_move: true,
+            can_resize: true,
+        };
+        let little_zen = WindowMeta {
+            title: "Quick Lookup".into(),
+            ..zen_main.clone()
+        };
+        c.set_float_rule(WindowMatcher::app("Zen"), true);
+        c.set_float_rule(
+            WindowMatcher {
+                app: Some("Zen".into()),
+                title: Some("/Zen Browser$/".into()),
+                ..WindowMatcher::default()
+            },
+            false,
+        );
+        assert_eq!(c.float_rule_for(&little_zen).map(|(_, f)| f), Some(true));
+        assert_eq!(c.float_rule_for(&zen_main).map(|(_, f)| f), Some(false));
+    }
+
+    #[test]
+    fn tile_rule_overrides_earlier_regex_even_after_exact_float() {
+        let mut c = Config::default();
+        c.set_float_app("/Zen/", true);
+        c.set_float_app("Zen", true);
+        c.set_float_app("Zen", false);
+
+        let zen = WindowMeta {
+            app: "Zen".into(),
+            ..WindowMeta::default()
+        };
+        let zen_nightly = WindowMeta {
+            app: "Zen Nightly".into(),
+            ..WindowMeta::default()
+        };
+        assert_eq!(c.float_rule_for(&zen).map(|(_, f)| f), Some(false));
+        assert_eq!(c.float_rule_for(&zen_nightly).map(|(_, f)| f), Some(true));
+    }
+
+    #[test]
+    fn tile_rule_overrides_earlier_overlapping_title_float_rule() {
+        let mut c = Config::default();
+        c.set_float_rule(
+            WindowMatcher {
+                app: Some("Zen".into()),
+                title: Some("Preview".into()),
+                ..WindowMatcher::default()
+            },
+            true,
+        );
+        c.set_float_app("Zen", true);
+        c.set_float_app("Zen", false);
+
+        let preview = WindowMeta {
+            app: "Zen".into(),
+            title: "Preview".into(),
+            ..WindowMeta::default()
+        };
+        assert_eq!(c.float_rule_for(&preview).map(|(_, f)| f), Some(false));
     }
 
     #[test]
