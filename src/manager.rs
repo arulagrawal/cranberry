@@ -874,6 +874,67 @@ impl<B: Backend> Manager<B> {
         out
     }
 
+    /// Spaces that currently have at least one non-minimised, non-sticky
+    /// window (tiled or floating).
+    fn non_empty_spaces(&mut self) -> HashSet<u64> {
+        let mut occupied = HashSet::new();
+        if !self.tree.is_empty() {
+            occupied.insert(self.active_space);
+        }
+        for (&sid, state) in &self.spaces {
+            if !state.tree.is_empty() {
+                occupied.insert(sid);
+            }
+        }
+        if let Some(windows) = self.backend.occupied_space_windows() {
+            for (id, sid) in windows {
+                if !self.closed.contains(&id) {
+                    occupied.insert(sid);
+                }
+            }
+        } else {
+            let ids: Vec<WinId> = self
+                .window_meta
+                .iter()
+                .filter(|(id, m)| {
+                    !self.closed.contains(id)
+                        && (m.tileable
+                            || m.movable
+                            || self.floating.contains(id)
+                            || self.is_tiled_anywhere(**id))
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            for sid in self.backend.window_spaces(&ids).into_values() {
+                occupied.insert(sid);
+            }
+        }
+        occupied
+    }
+
+    /// Resolves `next` or `prev` to the next non-empty Space on the current
+    /// display, wrapping around.
+    fn resolve_space_skip_empty(&mut self, dir: &str) -> Result<(usize, u64), String> {
+        let current = self.current_space();
+        let spaces = self.backend.display_spaces(current);
+        let Some(here) = spaces.iter().position(|s| *s == current) else {
+            return Err("the current Space is not on this display".into());
+        };
+        let occupied = self.non_empty_spaces();
+        let len = spaces.len();
+        for step in 1..=len {
+            let idx = match dir {
+                "next" => (here + step) % len,
+                "prev" => (here + len - step) % len,
+                _ => return Err(format!("space: --skip-empty does not apply to '{dir}'")),
+            };
+            if occupied.contains(&spaces[idx]) {
+                return Ok((idx + 1, spaces[idx]));
+            }
+        }
+        Err("no non-empty Space on this display".into())
+    }
+
     /// The Space number and id `space` (a number or a label) stands for, on
     /// the current display: Spaces are numbered from 1 on each display.
     fn resolve_space(&mut self, space: &str) -> Result<(usize, u64), String> {
@@ -2893,8 +2954,15 @@ impl<B: Backend> Manager<B> {
                 // Lets go of the windows, or tiles them, right away.
                 self.refresh();
             }
-            Command::Space(ref space) => {
-                let (_, sid) = self.resolve_space(space)?;
+            Command::Space {
+                ref space,
+                skip_empty,
+            } => {
+                let (_, sid) = if skip_empty {
+                    self.resolve_space_skip_empty(space)?
+                } else {
+                    self.resolve_space(space)?
+                };
                 if sid != self.current_space() {
                     self.backend.show_space(sid)?;
                 }
@@ -3304,6 +3372,17 @@ pub(crate) mod tests {
                 .filter(|id| !self.minimised.contains(id))
                 .map(|&id| (id, self.space_of.get(&id).copied().unwrap_or(0)))
                 .collect()
+        }
+        fn occupied_space_windows(&mut self) -> Option<HashMap<WinId, u64>> {
+            Some(
+                self.windows
+                    .iter()
+                    .filter(|w| !self.minimised.contains(&w.id))
+                    .filter(|w| !self.fading.contains(&w.id))
+                    .filter(|w| !self.sticky.contains(&w.id))
+                    .map(|w| (w.id, self.space_of.get(&w.id).copied().unwrap_or(0)))
+                    .collect(),
+            )
         }
         fn focused_window(&mut self) -> Option<WinId> {
             self.focused
@@ -7209,5 +7288,74 @@ pub(crate) mod tests {
             21,
             "immediate app-only Space rule must keep origin/master focused-display resolution"
         );
+    }
+
+    #[test]
+    fn space_skip_empty_skips_empty_spaces_and_wraps_around() {
+        let mut m = manager(0.0);
+        m.backend.spaces = vec![10, 20, 30, 40];
+        m.backend.active = 20;
+        m.refresh();
+
+        // Tiled window on Space 2 (20), floating window on unvisited Space 4 (40).
+        m.backend.open(1, "Terminal");
+        m.backend.space_of.insert(1, 20);
+        m.backend.open(2, "Calculator");
+        m.backend.space_of.insert(2, 40);
+        // Minimised window and sticky window on Space 3 (30) must NOT count as non-empty.
+        m.backend.open(3, "Safari");
+        m.backend.space_of.insert(3, 30);
+        m.backend.minimised.insert(3);
+        m.backend.open(4, "PiP");
+        m.backend.space_of.insert(4, 30);
+        m.backend.sticky.insert(4);
+        m.refresh();
+
+        // From Space 2, next --skip-empty skips empty Space 3 -> Space 4.
+        run(&mut m, "space next --skip-empty").unwrap();
+        assert_eq!(m.backend().active, 40);
+        m.refresh();
+
+        // From Space 4, next --skip-empty wraps past empty Space 1 -> Space 2.
+        run(&mut m, "space next --skip-empty").unwrap();
+        assert_eq!(m.backend().active, 20);
+        m.refresh();
+
+        // From Space 2, prev --skip-empty wraps past empty Space 1 -> Space 4.
+        run(&mut m, "space prev --skip-empty").unwrap();
+        assert_eq!(m.backend().active, 40);
+        m.refresh();
+
+        // From empty Space 3, next goes to 4 and prev goes to 2.
+        m.backend.active = 30;
+        m.refresh();
+        run(&mut m, "space next --skip-empty").unwrap();
+        assert_eq!(m.backend().active, 40);
+
+        m.backend.active = 30;
+        m.refresh();
+        run(&mut m, "space prev --skip-empty").unwrap();
+        assert_eq!(m.backend().active, 20);
+    }
+
+    #[test]
+    fn space_skip_empty_handles_single_occupied_and_all_empty_spaces() {
+        let mut m = manager(0.0);
+        m.backend.spaces = vec![10, 20, 30];
+        m.backend.active = 20;
+        m.refresh();
+
+        // All Spaces empty -> returns an error and stays put.
+        assert!(run(&mut m, "space next --skip-empty").is_err());
+        assert_eq!(m.backend().active, 20);
+
+        // Only the current Space is occupied -> stays put without error.
+        m.backend.open(1, "Terminal");
+        m.backend.space_of.insert(1, 20);
+        m.refresh();
+        run(&mut m, "space next --skip-empty").unwrap();
+        assert_eq!(m.backend().active, 20);
+        run(&mut m, "space prev --skip-empty").unwrap();
+        assert_eq!(m.backend().active, 20);
     }
 }
