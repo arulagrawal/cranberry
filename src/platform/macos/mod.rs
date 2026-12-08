@@ -873,13 +873,19 @@ impl MacBackend {
             return false;
         };
         // Its Spaces do not follow swipes, and it is no fault of theirs.
-        if spaces_sliding(self.connection) || self.mission_control_open() {
+        // An auto-hiding Dock that shows has a window as large as the display
+        // too, so Mission Control cannot be told from it: try the swipe.
+        let dock_hides = self.dock.hides();
+        if spaces_sliding(self.connection) || (!dock_hides && self.mission_control_open()) {
             return false;
         }
         let steps = to as i32 - from as i32;
         if instant::swipe(steps) && self.settles(|b| b.active_space() == space) {
             self.switch_misses = 0;
             return true;
+        }
+        if dock_hides && self.mission_control_open() {
+            return false;
         }
         self.switch_misses += 1;
         if self.switch_misses == INSTANT_MISSES {
